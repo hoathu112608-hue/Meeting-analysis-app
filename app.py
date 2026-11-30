@@ -209,11 +209,11 @@ def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 380):
     return fig
 
 
-def safe_selectbox(label: str, options_without_all: list[str], key: str) -> str:
+def sidebar_cascading_select(label: str, options_without_all: list[str], key: str) -> str:
     opts = ["All"] + sorted(options_without_all)
     current = st.session_state.get(key, "All")
     idx = opts.index(current) if current in opts else 0
-    return st.selectbox(label, opts, index=idx, key=key)
+    return st.sidebar.selectbox(label, opts, index=idx, key=key)
 
 
 # --- SIDEBAR: INPUT RAW DATA ---
@@ -260,120 +260,28 @@ if act_file and didw_file:
     by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
     df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
 
-    # --- SIDEBAR: CASCADING FILTERS ---
+    # --- SIDEBAR: CASCADING FILTERS + OK BUTTON ---
+    st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filters")
 
-    # 1. Sales Member trước để lọc động Region & Project Name tương ứng
     all_sales = [v for v in df_act["Sales Member"].dropna().unique() if str(v).strip() != ""]
-    sel_sales = safe_selectbox("Sales Member", all_sales, key="flt_sales")
+    sel_sales = sidebar_cascading_select("Sales Member", all_sales, key="sb_sales")
 
-    scope_by_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
+    scope_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
+    all_groups = [v for v in scope_sales["Group"].dropna().unique() if str(v).strip() != ""]
+    sel_group = sidebar_cascading_select("Group", all_groups, key="sb_group")
 
-    all_groups = [v for v in scope_by_sales["Group"].dropna().unique() if str(v).strip() != ""]
-    sel_group = safe_selectbox("Group", all_groups, key="flt_group")
+    scope_group = scope_sales if sel_group == "All" else scope_sales[scope_sales["Group"] == sel_group]
+    valid_regions = [v for v in scope_group["Region"].dropna().unique() if str(v).strip() != ""]
+    sel_region = sidebar_cascading_select("Region", valid_regions, key="sb_region")
 
-    scope_by_sales_group = scope_by_sales if sel_group == "All" else scope_by_sales[scope_by_sales["Group"] == sel_group]
+    scope_region = scope_group if sel_region == "All" else scope_group[scope_group["Region"] == sel_region]
+    valid_projects = [v for v in scope_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
+    sel_pjt = sidebar_cascading_select("Project Name", valid_projects, key="sb_pjt")
 
-    # Region chỉ hiện vùng tương ứng với Sales (và Group) đã chọn
-    valid_regions = [v for v in scope_by_sales_group["Region"].dropna().unique() if str(v).strip() != ""]
-    sel_region = safe_selectbox("Region", valid_regions, key="flt_region")
-
-    scope_by_region = scope_by_sales_group if sel_region == "All" else scope_by_sales_group[scope_by_sales_group["Region"] == sel_region]
-
-    # Project Name chỉ hiện project tương ứng với Sales / Group / Region đã chọn
-    valid_projects = [v for v in scope_by_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
-    sel_pjt = safe_selectbox("Project Name", valid_projects, key="flt_pjt")
-
-    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="flt_period")
+    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="sb_period")
 
     valid_d = df_act["_act_date"].dropna()
     d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
     d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
-    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="flt_start")
-    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="flt_end")
-
-    # Áp dụng bộ lọc trực tiếp (cập nhật ngay khi đổi filter)
-    df_f = df_act.copy()
-    if sel_sales != "All":
-        df_f = df_f[df_f["Sales Member"] == sel_sales]
-    if sel_group != "All":
-        df_f = df_f[df_f["Group"] == sel_group]
-    if sel_region != "All":
-        df_f = df_f[df_f["Region"] == sel_region]
-    if sel_pjt != "All":
-        df_f = df_f[df_f["Display Project Name"] == sel_pjt]
-    if sel_period != "All":
-        df_f = df_f[df_f["Period"] == sel_period]
-    df_f = df_f[
-        (df_f["_act_date"].isna())
-        | ((df_f["_act_date"] >= pd.to_datetime(sel_start)) & (df_f["_act_date"] <= pd.to_datetime(sel_end)))
-    ]
-
-    # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
-    st.markdown("---")
-    st.header("🌐 1. Tổng quan cả LT (Global Overview)")
-    overview_df = make_stage_chart_df(df_f)
-    st.plotly_chart(
-        plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=420),
-        use_container_width=True,
-    )
-
-    # --- SECTION 2: BREAKDOWN BY REGION (THEO TỪNG VÙNG) ---
-    st.markdown("---")
-    st.header("🌍 2. Tần suất theo từng Region")
-    regions_to_show = sorted([r for r in df_f["Region"].dropna().unique() if str(r).strip() != ""])
-    if not regions_to_show:
-        st.info("Không có dữ liệu Region theo bộ lọc hiện tại.")
-    else:
-        for reg in regions_to_show:
-            df_reg = df_f[df_f["Region"] == reg]
-            st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=360),
-                use_container_width=True,
-            )
-
-    # --- SECTION 3: BREAKDOWN BY SALES MEMBER (THEO TỪNG SALES) ---
-    st.markdown("---")
-    st.header("👤 3. Tần suất theo từng Sales Member")
-    sales_to_show = sorted([s for s in df_f["Sales Member"].dropna().unique() if str(s).strip() != ""])
-    if not sales_to_show:
-        st.info("Không có dữ liệu Sales Member theo bộ lọc hiện tại.")
-    else:
-        for sls in sales_to_show:
-            df_sls = df_f[df_f["Sales Member"] == sls]
-            st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=360),
-                use_container_width=True,
-            )
-
-    # --- BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
-    st.markdown("---")
-    st.subheader("📋 Bảng tổng hợp Meeting theo Sales Member & Download Excel")
-    pivot_sales = pd.pivot_table(
-        df_f[df_f["Activity_Category"] == "Meeting"],
-        values="Type",
-        index="Sales Member",
-        columns="Project Stage",
-        aggfunc="count",
-        fill_value=0,
-    ).reindex(columns=ALL_STAGES, fill_value=0)
-    pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
-    st.dataframe(pivot_sales, use_container_width=True)
-
-    out_buf = io.BytesIO()
-    with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
-        overview_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
-            writer, sheet_name="Summary_Stages"
-        )
-        pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales")
-        export_cols = [c for c in df_f.columns if not c.startswith("_")]
-        df_f[export_cols].to_excel(writer, sheet_name="Detail_Data", index=False)
-
-    st.download_button(
-        label="📥 Download Báo Cáo Excel (.xlsx)",
-        data=out_buf.getvalue(),
-        file_name="Meeting_Stage_Report_LT.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-else:
-    st.info("👈 Upload đủ 2 file **Activity Detail (.xlsx)** và **DIDW (.xlsx)** ở thanh bên trái.")
+    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_
