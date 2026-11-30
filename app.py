@@ -214,33 +214,12 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
       dense_rows = [
           [r.get(i, None) for i in range(max_col)] for r in parsed_rows
       ]
-
-      # Chọn dòng header có nhiều cột khớp từ khóa nghiệp vụ nhất
-      known_tokens = {
-          "sales member",
-          "project name",
-          "customer name",
-          "customer",
-          "sector",
-          "div",
-          "type",
-          "date",
-          "chance",
-          "design in",
-          "po",
-      }
       header_idx = 0
-      best_score = -1
-      for idx_r, r_vals in enumerate(dense_rows[:15]):
-        non_empty = [
-            x for x in r_vals if x is not None and str(x).strip() != ""
-        ]
-        token_hits = sum(
-            1 for x in non_empty if _norm(x) in known_tokens
-        )
-        score = token_hits * 100 + len(non_empty)
-        if score > best_score and len(non_empty) >= 2:
-          best_score = score
+      best_header_cnt = -1
+      for idx_r, r_vals in enumerate(dense_rows[:10]):
+        cnt = sum(1 for x in r_vals if x is not None and str(x).strip() != "")
+        if cnt > best_header_cnt:
+          best_header_cnt = cnt
           header_idx = idx_r
 
       raw_headers = dense_rows[header_idx]
@@ -325,65 +304,6 @@ def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
   )
 
 
-def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
-  resolved = []
-  cols = list(df_didw.columns)
-  cols_norm_map = {_norm(c): c for c in cols}
-
-  for idx, stage in enumerate(STAGES):
-    preferred_col = STAGE_COLS_DIDW[idx]
-    if (
-        preferred_col in df_didw.columns
-        and not _parse_dates_series(df_didw[preferred_col]).dropna().empty
-    ):
-      resolved.append(preferred_col)
-      continue
-
-    stage_norm = _norm(stage)
-    candidates = [
-        c
-        for c in cols
-        if stage_norm and stage_norm in _norm(c)
-    ]
-
-    valid_candidates = []
-    for c in candidates:
-      dt_c = _parse_dates_series(df_didw[c])
-      if not dt_c.dropna().empty:
-        valid_candidates.append(c)
-
-    if valid_candidates:
-      valid_candidates.sort(
-          key=lambda c: (
-              0 if _norm(c) == f"{stage_norm}.1" else (1 if ".1" in _norm(c) else 2),
-              len(str(c)),
-          )
-      )
-      resolved.append(valid_candidates[0])
-    elif preferred_col in df_didw.columns:
-      resolved.append(preferred_col)
-    elif f"{stage_norm}.1" in cols_norm_map:
-      resolved.append(cols_norm_map[f"{stage_norm}.1"])
-    else:
-      resolved.append(None)
-
-  return resolved
-
-
-def _find_col(df: pd.DataFrame, candidates: list):
-  cols_norm = {_norm(c): c for c in df.columns}
-  for cand in candidates:
-    cn = _norm(cand)
-    if cn in cols_norm:
-      return cols_norm[cn]
-  for cand in candidates:
-    cn = _norm(cand)
-    for col_n, orig_c in cols_norm.items():
-      if cn and cn in col_n:
-        return orig_c
-  return None
-
-
 @st.cache_data(show_spinner=False)
 def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act = read_excel_from_bytes(act_bytes)
@@ -392,29 +312,35 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act.columns = _dedup_columns(df_act.columns)
   df_didw.columns = _dedup_columns(df_didw.columns)
 
-  act_sector_col = _find_col(df_act, ["Sector", "Div", "Division"])
-  if act_sector_col:
-    df_act = df_act[
-        df_act[act_sector_col].astype(str).str.upper().str.strip() == "LT"
-    ]
+  if "Sector" in df_act.columns:
+    s_col = df_act["Sector"]
+    if isinstance(s_col, pd.DataFrame):
+      s_col = s_col.iloc[:, 0]
+    df_act = df_act[s_col.astype(str).str.upper().str.strip() == "LT"]
 
-  didw_sector_col = _find_col(df_didw, ["Sector", "Div", "Division"])
-  if didw_sector_col:
-    df_didw = df_didw[
-        df_didw[didw_sector_col].astype(str).str.upper().str.contains("LT", na=False)
-    ]
-
-  act_type_col = _find_col(df_act, ["Type", "Activity Type"])
-  act_date_col = _find_col(df_act, ["Date", "Activity Date"])
+  if "Sector" in df_didw.columns:
+    s_col_d = df_didw["Sector"]
+    if isinstance(s_col_d, pd.DataFrame):
+      s_col_d = s_col_d.iloc[:, 0]
+    df_didw = df_didw[s_col_d.astype(str).str.upper().str.strip() == "LT"]
+  elif "Div" in df_didw.columns:
+    div_col = df_didw["Div"]
+    if isinstance(div_col, pd.DataFrame):
+      div_col = div_col.iloc[:, 0]
+    df_didw = df_didw[div_col.astype(str).str.upper().str.contains("LT")]
 
   meeting_types = ["meeting", "meeting(on-line)", "meeting online"]
   meal_types = ["meal"]
   valid_types = meeting_types + meal_types
 
+  type_col = df_act["Type"]
+  if isinstance(type_col, pd.DataFrame):
+    type_col = type_col.iloc[:, 0]
+
   df_act_clean = df_act[
-      df_act[act_type_col].astype(str).str.lower().str.strip().isin(valid_types)
+      type_col.astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
-  df_act_clean["Date"] = _parse_dates_series(df_act_clean[act_date_col])
+  df_act_clean["Date"] = _parse_dates_series(df_act_clean["Date"])
 
   def get_act_category(t):
     t_str = _norm(t)
@@ -422,59 +348,43 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
       return "Meal"
     return "Meeting"
 
-  df_act_clean["Activity_Category"] = df_act_clean[act_type_col].apply(
+  df_act_clean["Activity_Category"] = df_act_clean["Type"].apply(
       get_act_category
   )
 
-  resolved_stage_cols = _resolve_stage_cols(df_didw)
-  for col in resolved_stage_cols:
-    if col and col in df_didw.columns:
+  for col in STAGE_COLS_DIDW:
+    if col in df_didw.columns:
       df_didw[col] = _parse_dates_series(df_didw[col])
 
-  didw_sales_col = _find_col(df_didw, ["Sales Member", "Sales"])
-  didw_pjt_col = _find_col(df_didw, ["Project Name", "Project"])
-  didw_cust_col = _find_col(df_didw, ["Customer Name", "Customer"])
-
-  act_sales_col = _find_col(df_act_clean, ["Sales Member", "Sales"])
-  act_pjt_col = _find_col(df_act_clean, ["Project Name", "Project"])
-  act_cust_col = _find_col(df_act_clean, ["Customer", "Customer Name"])
-
-  didw_sales_pjt_dict = {}
-  didw_sales_cust_dict = {}
   didw_pjt_dict = {}
   didw_cust_dict = {}
 
   for _, didw_row in df_didw.iterrows():
-    sales = _norm(didw_row.get(didw_sales_col)) if didw_sales_col else ""
-    pjt = _norm(didw_row.get(didw_pjt_col)) if didw_pjt_col else ""
-    cust = _norm(didw_row.get(didw_cust_col)) if didw_cust_col else ""
+    sales = _norm(didw_row.get("Sales Member"))
+    pjt = _norm(didw_row.get("Project Name"))
+    cust = _norm(didw_row.get("Customer Name"))
 
     stages_dates = []
-    for s_name, col in zip(STAGES, resolved_stage_cols):
-      if not col:
-        continue
-      d = didw_row.get(col)
-      if pd.notna(d):
-        stages_dates.append((s_name, pd.to_datetime(d).normalize()))
+    for s_name, col in zip(STAGES, STAGE_COLS_DIDW):
+      if col in df_didw.columns:
+        d = didw_row.get(col)
+        if pd.notna(d):
+          stages_dates.append((s_name, pd.to_datetime(d).normalize()))
 
     if not stages_dates:
       continue
 
     item = {"stages": stages_dates}
-    if sales and pjt and (sales, pjt) not in didw_sales_pjt_dict:
-      didw_sales_pjt_dict[(sales, pjt)] = item
-    if sales and cust and (sales, cust) not in didw_sales_cust_dict:
-      didw_sales_cust_dict[(sales, cust)] = item
-    if pjt and pjt not in didw_pjt_dict:
-      didw_pjt_dict[pjt] = item
-    if cust and cust not in didw_cust_dict:
-      didw_cust_dict[cust] = item
+    if sales and pjt and (sales, pjt) not in didw_pjt_dict:
+      didw_pjt_dict[(sales, pjt)] = item
+    if sales and cust and (sales, cust) not in didw_cust_dict:
+      didw_cust_dict[(sales, cust)] = item
 
   assigned_stages = []
   for _, act_row in df_act_clean.iterrows():
-    sales = _norm(act_row.get(act_sales_col)) if act_sales_col else ""
-    pjt = _norm(act_row.get(act_pjt_col)) if act_pjt_col else ""
-    cust = _norm(act_row.get(act_cust_col)) if act_cust_col else ""
+    sales = _norm(act_row.get("Sales Member"))
+    cust = _norm(act_row.get("Customer"))
+    pjt = _norm(act_row.get("Project Name"))
     act_date = act_row["Date"]
 
     assigned_stage = "Non-Relevant"
@@ -482,13 +392,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
     if pd.notna(act_date):
       matched_item = None
       if sales and pjt:
-        matched_item = didw_sales_pjt_dict.get((sales, pjt))
+        matched_item = didw_pjt_dict.get((sales, pjt))
       if not matched_item and sales and cust:
-        matched_item = didw_sales_cust_dict.get((sales, cust))
-      if not matched_item and pjt:
-        matched_item = didw_pjt_dict.get(pjt)
-      if not matched_item and cust:
-        matched_item = didw_cust_dict.get(cust)
+        matched_item = didw_cust_dict.get((sales, cust))
 
       if matched_item:
         dates = matched_item["stages"]
