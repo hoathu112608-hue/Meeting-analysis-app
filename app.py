@@ -44,6 +44,7 @@ STAGE_COLS_DIDW = [
     "Design Win.1",
     "PO.1",
 ]
+STAGE_ORDER_MAP = {name: idx for idx, name in enumerate(STAGES)}
 
 
 def _norm(val) -> str:
@@ -57,9 +58,16 @@ def _norm(val) -> str:
   except Exception:
     pass
   s = str(val).strip().lower()
-  if s in ("nan", "none", "nat", ""):
+  if s in ("nan", "none", "nat", "", "-"):
     return ""
   return re.sub(r"\s+", " ", s)
+
+
+def _norm_key(val) -> str:
+  s = _norm(val)
+  if not s:
+    return ""
+  return re.sub(r"[\s\-_/]+", " ", s).strip()
 
 
 def _dedup_columns(cols) -> list:
@@ -78,18 +86,34 @@ def _dedup_columns(cols) -> list:
   return result
 
 
+def _as_series(col_obj) -> pd.Series:
+  if isinstance(col_obj, pd.Series):
+    return col_obj
+  if isinstance(col_obj, pd.DataFrame):
+    if col_obj.shape[1] == 1:
+      return col_obj.iloc[:, 0]
+    best_idx = 0
+    best_cnt = -1
+    for i in range(col_obj.shape[1]):
+      cnt = int(col_obj.iloc[:, i].notna().sum())
+      if cnt > best_cnt:
+        best_cnt = cnt
+        best_idx = i
+    return col_obj.iloc[:, best_idx]
+  return pd.Series(col_obj)
+
+
 def _parse_dates_series(series) -> pd.Series:
-  if isinstance(series, pd.DataFrame):
-    series = series.iloc[:, 0]
-  if not isinstance(series, pd.Series):
-    series = pd.Series(series)
+  s = _as_series(series)
+  if s.empty:
+    return pd.to_datetime(s, errors="coerce")
 
-  parsed = pd.to_datetime(series, errors="coerce")
+  parsed = pd.to_datetime(s, errors="coerce")
 
-  missing_mask = parsed.isna() & series.notna()
+  missing_mask = parsed.isna() & s.notna()
   if missing_mask.any():
     str_vals = (
-        series[missing_mask]
+        s[missing_mask]
         .astype(str)
         .str.strip()
         .replace({"": None, "nan": None, "NaT": None, "-": None})
@@ -118,12 +142,17 @@ def _parse_dates_series(series) -> pd.Series:
       )
       parsed.loc[try_dayfirst.dropna().index] = try_dayfirst.dropna()
 
-  s_num = pd.to_numeric(series, errors="coerce")
-  valid_serial = s_num.notna() & (s_num >= 10000) & (s_num <= 80000)
-  if valid_serial.any():
-    parsed.loc[valid_serial] = pd.to_datetime(
-        s_num[valid_serial], unit="D", origin="1899-12-30", errors="coerce"
-    )
+  still_na_all = parsed.isna() & s.notna()
+  if still_na_all.any():
+    s_num = pd.to_numeric(s[still_na_all], errors="coerce")
+    valid_serial = s_num.notna() & (s_num >= 20000) & (s_num <= 60000)
+    if valid_serial.any():
+      parsed.loc[s_num[valid_serial].index] = pd.to_datetime(
+          s_num[valid_serial],
+          unit="D",
+          origin="1899-12-30",
+          errors="coerce",
+      )
 
   return pd.to_datetime(parsed, errors="coerce").dt.normalize()
 
@@ -160,6 +189,36 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
 
     best_df = None
     best_cells = 0
+
+    known_tokens = {
+        "sales member",
+        "project name",
+        "customer name",
+        "customer",
+        "sector",
+        "div",
+        "type",
+        "date",
+        "region",
+        "chance",
+        "chance.1",
+        "get design info",
+        "get design info.1",
+        "design in",
+        "design in.1",
+        "1st quotation",
+        "1st quotation.1",
+        "approval sample",
+        "approval sample.1",
+        "final quotation",
+        "final quotation.1",
+        "reliability approval",
+        "reliability approval.1",
+        "design win",
+        "design win.1",
+        "po",
+        "po.1",
+    }
 
     for sf in sheet_files:
       root = ET.fromstring(zf.read(sf))
@@ -215,30 +274,14 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
           [r.get(i, None) for i in range(max_col)] for r in parsed_rows
       ]
 
-      # Chọn dòng header có nhiều cột khớp từ khóa nghiệp vụ nhất
-      known_tokens = {
-          "sales member",
-          "project name",
-          "customer name",
-          "customer",
-          "sector",
-          "div",
-          "type",
-          "date",
-          "chance",
-          "design in",
-          "po",
-      }
       header_idx = 0
       best_score = -1
       for idx_r, r_vals in enumerate(dense_rows[:15]):
         non_empty = [
             x for x in r_vals if x is not None and str(x).strip() != ""
         ]
-        token_hits = sum(
-            1 for x in non_empty if _norm(x) in known_tokens
-        )
-        score = token_hits * 100 + len(non_empty)
+        token_hits = sum(1 for x in non_empty if _norm(x) in known_tokens)
+        score = token_hits * 200 + len(non_empty)
         if score > best_score and len(non_empty) >= 2:
           best_score = score
           header_idx = idx_r
@@ -332,38 +375,30 @@ def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
 
   for idx, stage in enumerate(STAGES):
     preferred_col = STAGE_COLS_DIDW[idx]
-    if (
-        preferred_col in df_didw.columns
-        and not _parse_dates_series(df_didw[preferred_col]).dropna().empty
-    ):
+    if preferred_col in df_didw.columns:
       resolved.append(preferred_col)
       continue
 
     stage_norm = _norm(stage)
-    candidates = [
-        c
-        for c in cols
-        if stage_norm and stage_norm in _norm(c)
-    ]
+    if f"{stage_norm}.1" in cols_norm_map:
+      resolved.append(cols_norm_map[f"{stage_norm}.1"])
+      continue
 
-    valid_candidates = []
-    for c in candidates:
-      dt_c = _parse_dates_series(df_didw[c])
-      if not dt_c.dropna().empty:
-        valid_candidates.append(c)
+    candidates = [c for c in cols if stage_norm and stage_norm in _norm(c)]
+    valid_candidates = [
+        c
+        for c in candidates
+        if not _parse_dates_series(df_didw[c]).dropna().empty
+    ]
 
     if valid_candidates:
       valid_candidates.sort(
           key=lambda c: (
-              0 if _norm(c) == f"{stage_norm}.1" else (1 if ".1" in _norm(c) else 2),
+              0 if ".1" in _norm(c) else (1 if "date" in _norm(c) else 2),
               len(str(c)),
           )
       )
       resolved.append(valid_candidates[0])
-    elif preferred_col in df_didw.columns:
-      resolved.append(preferred_col)
-    elif f"{stage_norm}.1" in cols_norm_map:
-      resolved.append(cols_norm_map[f"{stage_norm}.1"])
     else:
       resolved.append(None)
 
@@ -384,6 +419,62 @@ def _find_col(df: pd.DataFrame, candidates: list):
   return None
 
 
+def _assign_stage_by_rule(stages_dates: list, act_date: pd.Timestamp) -> str:
+  """Gán stage theo quy tắc mốc ngày tăng dần (bỏ qua stage trống ngày; >= stage cuối giữ stage đó)."""
+  if not stages_dates or pd.isna(act_date):
+    return "Non-Relevant"
+
+  # Sắp xếp mốc ngày tăng dần; nếu trùng ngày ưu tiên stage đứng sau theo tiến trình STAGES
+  sorted_pairs = sorted(
+      stages_dates, key=lambda x: (x[1], STAGE_ORDER_MAP.get(x[0], 999))
+  )
+
+  # Nếu Activity Date nhỏ hơn mốc ngày của stage đầu tiên có dữ liệu -> Non-Relevant
+  if act_date < sorted_pairs[0][1]:
+    return "Non-Relevant"
+
+  reached = [pair for pair in sorted_pairs if pair[1] <= act_date]
+  if not reached:
+    return "Non-Relevant"
+
+  return reached[-1][0]
+
+
+def _make_bar_chart(
+    df_plot: pd.DataFrame,
+    title: str = "",
+    height: int = 480,
+    show_title: bool = False,
+):
+  fig = px.bar(
+      df_plot,
+      x="Assigned_Stage",
+      y=["Meeting", "Meal"],
+      barmode="group",
+      text_auto=True,
+      title=title if show_title else None,
+      labels={
+          "Assigned_Stage": "Project Stage",
+          "value": "Count",
+          "variable": "Activity Type",
+      },
+      color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
+  )
+  fig.update_traces(textposition="outside", cliponaxis=False)
+  fig.update_layout(
+      xaxis_title="Project Stage",
+      yaxis_title="Count",
+      legend_title="Activity Type",
+      height=height,
+      bargap=0.22,
+      bargroupgap=0.08,
+      margin=dict(l=50, r=40, t=50, b=80),
+      xaxis=dict(tickangle=-20, automargin=True),
+      yaxis=dict(automargin=True),
+  )
+  return fig
+
+
 @st.cache_data(show_spinner=False)
 def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act = read_excel_from_bytes(act_bytes)
@@ -394,14 +485,14 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
 
   act_sector_col = _find_col(df_act, ["Sector", "Div", "Division"])
   if act_sector_col:
-    df_act = df_act[
-        df_act[act_sector_col].astype(str).str.upper().str.strip() == "LT"
-    ]
+    s_col = _as_series(df_act[act_sector_col])
+    df_act = df_act[s_col.astype(str).str.upper().str.strip() == "LT"]
 
   didw_sector_col = _find_col(df_didw, ["Sector", "Div", "Division"])
   if didw_sector_col:
+    s_col_d = _as_series(df_didw[didw_sector_col])
     df_didw = df_didw[
-        df_didw[didw_sector_col].astype(str).str.upper().str.contains("LT", na=False)
+        s_col_d.astype(str).str.upper().str.contains("LT", na=False)
     ]
 
   act_type_col = _find_col(df_act, ["Type", "Activity Type"])
@@ -411,8 +502,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   meal_types = ["meal"]
   valid_types = meeting_types + meal_types
 
+  type_col = _as_series(df_act[act_type_col])
   df_act_clean = df_act[
-      df_act[act_type_col].astype(str).str.lower().str.strip().isin(valid_types)
+      type_col.astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = _parse_dates_series(df_act_clean[act_date_col])
 
@@ -422,9 +514,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
       return "Meal"
     return "Meeting"
 
-  df_act_clean["Activity_Category"] = df_act_clean[act_type_col].apply(
-      get_act_category
-  )
+  df_act_clean["Activity_Category"] = _as_series(
+      df_act_clean[act_type_col]
+  ).apply(get_act_category)
 
   resolved_stage_cols = _resolve_stage_cols(df_didw)
   for col in resolved_stage_cols:
@@ -441,13 +533,11 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
 
   didw_sales_pjt_dict = {}
   didw_sales_cust_dict = {}
-  didw_pjt_dict = {}
-  didw_cust_dict = {}
 
   for _, didw_row in df_didw.iterrows():
     sales = _norm(didw_row.get(didw_sales_col)) if didw_sales_col else ""
-    pjt = _norm(didw_row.get(didw_pjt_col)) if didw_pjt_col else ""
-    cust = _norm(didw_row.get(didw_cust_col)) if didw_cust_col else ""
+    pjt = _norm_key(didw_row.get(didw_pjt_col)) if didw_pjt_col else ""
+    cust = _norm_key(didw_row.get(didw_cust_col)) if didw_cust_col else ""
 
     stages_dates = []
     for s_name, col in zip(STAGES, resolved_stage_cols):
@@ -465,16 +555,12 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
       didw_sales_pjt_dict[(sales, pjt)] = item
     if sales and cust and (sales, cust) not in didw_sales_cust_dict:
       didw_sales_cust_dict[(sales, cust)] = item
-    if pjt and pjt not in didw_pjt_dict:
-      didw_pjt_dict[pjt] = item
-    if cust and cust not in didw_cust_dict:
-      didw_cust_dict[cust] = item
 
   assigned_stages = []
   for _, act_row in df_act_clean.iterrows():
     sales = _norm(act_row.get(act_sales_col)) if act_sales_col else ""
-    pjt = _norm(act_row.get(act_pjt_col)) if act_pjt_col else ""
-    cust = _norm(act_row.get(act_cust_col)) if act_cust_col else ""
+    pjt = _norm_key(act_row.get(act_pjt_col)) if act_pjt_col else ""
+    cust = _norm_key(act_row.get(act_cust_col)) if act_cust_col else ""
     act_date = act_row["Date"]
 
     assigned_stage = "Non-Relevant"
@@ -485,21 +571,11 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
         matched_item = didw_sales_pjt_dict.get((sales, pjt))
       if not matched_item and sales and cust:
         matched_item = didw_sales_cust_dict.get((sales, cust))
-      if not matched_item and pjt:
-        matched_item = didw_pjt_dict.get(pjt)
-      if not matched_item and cust:
-        matched_item = didw_cust_dict.get(cust)
 
       if matched_item:
-        dates = matched_item["stages"]
-        for i in range(len(dates)):
-          s_name, s_date = dates[i]
-          next_date = dates[i + 1][1] if i + 1 < len(dates) else None
-
-          if s_date <= act_date:
-            if next_date is None or act_date < next_date:
-              assigned_stage = s_name
-              break
+        assigned_stage = _assign_stage_by_rule(
+            matched_item["stages"], act_date
+        )
 
     assigned_stages.append(assigned_stage)
 
@@ -545,29 +621,31 @@ try:
   st.sidebar.header("🔍 Filters")
 
   sales_list = ["All"] + sorted(
-      df_processed["Sales Member"].dropna().unique().tolist()
+      _as_series(df_processed["Sales Member"]).dropna().unique().tolist()
   )
   selected_sales = st.sidebar.selectbox("Sales Member", sales_list)
 
   df_temp_region = df_processed.copy()
   if selected_sales != "All":
     df_temp_region = df_temp_region[
-        df_temp_region["Sales Member"] == selected_sales
+        _as_series(df_temp_region["Sales Member"]) == selected_sales
     ]
   region_list = ["All"] + sorted(
-      df_temp_region["Region"].dropna().unique().tolist()
+      _as_series(df_temp_region["Region"]).dropna().unique().tolist()
   )
   selected_region = st.sidebar.selectbox("Region", region_list)
 
   df_temp_pjt = df_temp_region.copy()
   if selected_region != "All":
-    df_temp_pjt = df_temp_pjt[df_temp_pjt["Region"] == selected_region]
+    df_temp_pjt = df_temp_pjt[
+        _as_series(df_temp_pjt["Region"]) == selected_region
+    ]
   pjt_list = ["All"] + sorted(
-      df_temp_pjt["Project Name"].dropna().unique().tolist()
+      _as_series(df_temp_pjt["Project Name"]).dropna().unique().tolist()
   )
   selected_pjt = st.sidebar.selectbox("Project Name", pjt_list)
 
-  valid_dates = df_processed["Date"].dropna()
+  valid_dates = _as_series(df_processed["Date"]).dropna()
   if valid_dates.empty:
     st.warning("Không tìm thấy cột ngày hợp lệ trong dữ liệu Activity Detail.")
     st.stop()
@@ -589,22 +667,33 @@ try:
   if st.session_state.submitted:
     df_filtered = df_processed.copy()
     if selected_sales != "All":
-      df_filtered = df_filtered[df_filtered["Sales Member"] == selected_sales]
+      df_filtered = df_filtered[
+          _as_series(df_filtered["Sales Member"]) == selected_sales
+      ]
     if selected_region != "All":
-      df_filtered = df_filtered[df_filtered["Region"] == selected_region]
+      df_filtered = df_filtered[
+          _as_series(df_filtered["Region"]) == selected_region
+      ]
     if selected_pjt != "All":
-      df_filtered = df_filtered[df_filtered["Project Name"] == selected_pjt]
+      df_filtered = df_filtered[
+          _as_series(df_filtered["Project Name"]) == selected_pjt
+      ]
 
     if start_date and end_date:
+      f_dates = _as_series(df_filtered["Date"]).dt.date
       df_filtered = df_filtered[
-          (df_filtered["Date"].dt.date >= start_date)
-          & (df_filtered["Date"].dt.date <= end_date)
+          (f_dates >= start_date) & (f_dates <= end_date)
       ]
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Filtered Activities (LT)", len(df_filtered))
-    col2.metric("Participating Sales", df_filtered["Sales Member"].nunique())
-    col3.metric("Total Projects", df_filtered["Project Name"].nunique())
+    col2.metric(
+        "Participating Sales",
+        _as_series(df_filtered["Sales Member"]).nunique(),
+    )
+    col3.metric(
+        "Total Projects", _as_series(df_filtered["Project Name"]).nunique()
+    )
 
     st.markdown("---")
     categories_order = STAGES + ["Non-Relevant"]
@@ -625,33 +714,19 @@ try:
     )
     df_global_plot = df_grouped_global.reset_index()
 
-    fig_global = px.bar(
-        df_global_plot,
-        x="Assigned_Stage",
-        y=["Meeting", "Meal"],
-        barmode="group",
-        text_auto=True,
-        labels={
-            "Assigned_Stage": "Project Stage",
-            "value": "Count",
-            "variable": "Activity Type",
-        },
-        color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
-    )
-    fig_global.update_layout(
-        xaxis_title="Project Stage",
-        yaxis_title="Count",
-        legend_title="Activity Type",
-    )
+    fig_global = _make_bar_chart(df_global_plot, height=500)
     st.plotly_chart(fig_global, use_container_width=True, key="global_chart")
 
+    st.markdown("---")
     st.subheader("🌍 Breakdown by Region (LT)")
-    regions = sorted(df_filtered["Region"].dropna().unique().tolist())
+    regions = sorted(
+        _as_series(df_filtered["Region"]).dropna().unique().tolist()
+    )
     region_data_dict = {}
     if regions:
       for reg in regions:
-        st.markdown(f"**Region: {reg}**")
-        df_reg = df_filtered[df_filtered["Region"] == reg]
+        st.markdown(f"#### Region: {reg}")
+        df_reg = df_filtered[_as_series(df_filtered["Region"]) == reg]
         df_reg_grouped = (
             df_reg.groupby(["Assigned_Stage", "Activity_Category"])
             .size()
@@ -666,38 +741,24 @@ try:
         df_reg_plot = df_reg_grouped.reset_index()
         region_data_dict[reg] = df_reg_plot
 
-        fig_reg = px.bar(
-            df_reg_plot,
-            x="Assigned_Stage",
-            y=["Meeting", "Meal"],
-            barmode="group",
-            text_auto=True,
-            labels={
-                "Assigned_Stage": "Project Stage",
-                "value": "Count",
-                "variable": "Activity Type",
-            },
-            color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
-        )
-        fig_reg.update_layout(
-            xaxis_title="Project Stage",
-            yaxis_title="Count",
-            legend_title="Activity Type",
-            height=350,
-        )
+        fig_reg = _make_bar_chart(df_reg_plot, height=420)
         st.plotly_chart(
             fig_reg, use_container_width=True, key=f"reg_chart_{reg}"
         )
+        st.markdown("<br>", unsafe_allow_html=True)
     else:
       st.info("No region data available.")
 
+    st.markdown("---")
     st.subheader("👤 Breakdown by Sales Member (LT)")
-    sales_members = sorted(df_filtered["Sales Member"].dropna().unique().tolist())
+    sales_members = sorted(
+        _as_series(df_filtered["Sales Member"]).dropna().unique().tolist()
+    )
     sales_data_dict = {}
     if sales_members:
       for sales_m in sales_members:
-        st.markdown(f"**Sales Member: {sales_m}**")
-        df_s = df_filtered[df_filtered["Sales Member"] == sales_m]
+        st.markdown(f"#### Sales Member: {sales_m}")
+        df_s = df_filtered[_as_series(df_filtered["Sales Member"]) == sales_m]
         df_s_grouped = (
             df_s.groupby(["Assigned_Stage", "Activity_Category"])
             .size()
@@ -712,34 +773,17 @@ try:
         df_s_plot = df_s_grouped.reset_index()
         sales_data_dict[sales_m] = df_s_plot
 
-        fig_s = px.bar(
-            df_s_plot,
-            x="Assigned_Stage",
-            y=["Meeting", "Meal"],
-            barmode="group",
-            text_auto=True,
-            labels={
-                "Assigned_Stage": "Project Stage",
-                "value": "Count",
-                "variable": "Activity Type",
-            },
-            color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
-        )
-        fig_s.update_layout(
-            xaxis_title="Project Stage",
-            yaxis_title="Count",
-            legend_title="Activity Type",
-            height=320,
-        )
+        fig_s = _make_bar_chart(df_s_plot, height=390)
         st.plotly_chart(
             fig_s, use_container_width=True, key=f"sales_chart_{sales_m}"
         )
+        st.markdown("<br>", unsafe_allow_html=True)
     else:
       st.info("No sales member data available.")
 
     st.markdown("---")
     st.subheader("📋 Detailed Data Table")
-    st.dataframe(df_filtered, use_container_width=True)
+    st.dataframe(df_filtered, use_container_width=True, height=420)
 
     wb = openpyxl.Workbook()
 
@@ -771,8 +815,8 @@ try:
     )
     chart_global.add_data(data_ref_g, titles_from_data=True)
     chart_global.set_categories(cats_ref_g)
-    chart_global.height = 13
-    chart_global.width = 24
+    chart_global.height = 16
+    chart_global.width = 30
     ws_global.add_chart(chart_global, "F2")
 
     if region_data_dict:
@@ -813,10 +857,10 @@ try:
         )
         chart_r.add_data(data_ref_r, titles_from_data=True)
         chart_r.set_categories(cats_ref_r)
-        chart_r.height = 11
-        chart_r.width = 22
+        chart_r.height = 14
+        chart_r.width = 26
         ws_region.add_chart(chart_r, f"F{table_start_row}")
-        curr_row = table_start_row + 22
+        curr_row = table_start_row + 28
 
     if sales_data_dict:
       ws_sales = wb.create_sheet(title="Sales Breakdown")
@@ -856,22 +900,24 @@ try:
         )
         chart_s.add_data(data_ref_s, titles_from_data=True)
         chart_s.set_categories(cats_ref_s)
-        chart_s.height = 11
-        chart_s.width = 22
+        chart_s.height = 14
+        chart_s.width = 26
         ws_sales.add_chart(chart_s, f"F{table_start_s}")
-        curr_row_s = table_start_s + 22
+        curr_row_s = table_start_s + 28
 
     ws_details = wb.create_sheet(title="Filtered Details")
     df_details_export = df_filtered.copy()
     if "Date" in df_details_export.columns:
-      df_details_export["Date"] = df_details_export["Date"].astype(str)
+      df_details_export["Date"] = _as_series(df_details_export["Date"]).astype(
+          str
+      )
     for r in dataframe_to_rows(df_details_export, index=False, header=True):
       ws_details.append(r)
 
     ws_raw = wb.create_sheet(title="Original Raw Data")
     df_raw_export = read_excel_from_bytes(act_bytes)
     if "Date" in df_raw_export.columns:
-      df_raw_export["Date"] = df_raw_export["Date"].astype(str)
+      df_raw_export["Date"] = _as_series(df_raw_export["Date"]).astype(str)
     for r in dataframe_to_rows(df_raw_export, index=False, header=True):
       ws_raw.append(r)
 
