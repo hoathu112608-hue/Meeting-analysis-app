@@ -319,37 +319,3 @@ try:
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Filtered Activities (LT)", len(df_filtered))
-    col2.metric("Participating Sales", df_filtered["Sales Member"].nunique())
-    col3.metric("Total Projects", df_filtered["Project Name"].nunique())
-
-    st.markdown("---")
-    categories_order = STAGES + ["Non-Relevant"]
-
-    st.subheader(
-        "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
-    )
-    df_grouped_global = (
-        df_filtered.groupby(["Assigned_Stage", "Activity_Category"])
-        .size()
-        .unstack(fill_value=0)
-    )
-    for col_name in ["Meeting", "Meal"]:
-      if col_name not in df_grouped_global.columns:
-        df_grouped_global[col_name] = 0
-    df_grouped_global = df_grouped_global[["Meeting", "Meal"]].reindex(
-        categories_order, fill_value=0
-    )
-    df_global_plot = df_grouped_global.reset_index()
-
-    fig_global = px.bar(
-        df_global_plot,
-        x="Assigned_Stage",
-        y=["Meeting", "Meal"],
-        barmode="group",
-        text_auto=True,
-        labels={
-            "Assigned_Stage": "Project Stage",
-            "value": "Count",
-            "variable": "Activity Type",
-        },
-        color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF55
