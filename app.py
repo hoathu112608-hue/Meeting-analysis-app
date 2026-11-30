@@ -174,7 +174,6 @@ def _to_bytes(file_source) -> bytes:
 
 @st.cache_data(show_spinner=False)
 def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
-  # 1. Đọc chuẩn bằng pandas / openpyxl
   try:
     df = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
     if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
@@ -182,7 +181,6 @@ def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
   except Exception:
     pass
 
-  # 2. Thử calamine nếu có cài
   try:
     df = pd.read_excel(io.BytesIO(raw_bytes), engine="calamine")
     if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
@@ -190,11 +188,9 @@ def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
   except Exception:
     pass
 
-  # 3. Đọc thẳng sheet XML bên trong file ZIP (.xlsx) khi thiếu/lệch workbook.xml hoặc .rels
   if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
     return _read_xlsx_zip_raw(raw_bytes)
 
-  # 4. Thử các định dạng khác (.xls / html / csv)
   for eng in ("xlrd", "pyxlsb"):
     try:
       return pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
@@ -225,17 +221,13 @@ def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
   )
 
 
-def read_excel_safely(file_source) -> pd.DataFrame:
-  return read_excel_from_bytes(_to_bytes(file_source))
-
-
 @st.cache_data(show_spinner=False)
 def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act = read_excel_from_bytes(act_bytes)
   df_didw = read_excel_from_bytes(didw_bytes)
 
-  df_act.columns = [c.strip(".").strip() for c in df_act.columns]
-  df_didw.columns = [c.strip(".").strip() for c in df_didw.columns]
+  df_act.columns = [str(c).strip(".").strip() for c in df_act.columns]
+  df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
 
   if "Sector" in df_act.columns:
     df_act = df_act[df_act["Sector"].astype(str).str.upper() == "LT"]
@@ -250,7 +242,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   valid_types = meeting_types + meal_types
 
   df_act_clean = df_act[
-      df_act["Type"].astype(str).str.lower().isin(valid_types)
+      df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = pd.to_datetime(
       df_act_clean["Date"], errors="coerce"
@@ -385,8 +377,13 @@ try:
   )
   selected_pjt = st.sidebar.selectbox("Project Name", pjt_list)
 
-  min_date = df_processed["Date"].min().date()
-  max_date = df_processed["Date"].max().date()
+  valid_dates = df_processed["Date"].dropna()
+  if valid_dates.empty:
+    st.warning("Không tìm thấy cột ngày hợp lệ trong dữ liệu Activity Detail.")
+    st.stop()
+
+  min_date = valid_dates.min().date()
+  max_date = valid_dates.max().date()
 
   st.sidebar.markdown("---")
   st.sidebar.markdown("📅 **Period**")
@@ -413,6 +410,20 @@ try:
           (df_filtered["Date"].dt.date >= start_date)
           & (df_filtered["Date"].dt.date <= end_date)
       ]
+
+    with st.expander("🩺 Chẩn đoán nhanh lý do Non-Relevant"):
+      st.write("Tổng dòng sau lọc:", len(df_filtered))
+      st.write(
+          "Phân bố Assigned_Stage:",
+          df_filtered["Assigned_Stage"].value_counts(dropna=False),
+      )
+      st.write("Số dòng DIDW (LT):", len(df_didw_raw))
+      st.write(
+          "Khoảng ngày Date trong Activity:",
+          df_filtered["Date"].min(),
+          "->",
+          df_filtered["Date"].max(),
+      )
 
     # --- MAIN DASHBOARD ---
     col1, col2, col3 = st.columns(3)
@@ -562,7 +573,6 @@ try:
     # --- EXCEL EXPORT CHUYÊN NGHIỆP: CHỐNG CHỒNG CHÉO BIỂU ĐỒ ---
     wb = openpyxl.Workbook()
 
-    # Sheet 1: Global Summary & Chart
     ws_global = wb.active
     ws_global.title = "Global Summary"
     for r in dataframe_to_rows(df_global_plot, index=False, header=True):
@@ -592,7 +602,6 @@ try:
     chart_global.width = 24
     ws_global.add_chart(chart_global, "F2")
 
-    # Sheet 2: Region Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if region_data_dict:
       ws_region = wb.create_sheet(title="Region Breakdown")
       curr_row = 1
@@ -638,7 +647,6 @@ try:
 
         curr_row = table_start_row + 22
 
-    # Sheet 3: Sales Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if sales_data_dict:
       ws_sales = wb.create_sheet(title="Sales Breakdown")
       curr_row_s = 1
@@ -664,62 +672,3 @@ try:
         chart_s.dataLabels.showSerName = False
 
         data_ref_s = Reference(
-            ws_sales,
-            min_col=2,
-            min_row=table_start_s,
-            max_row=table_end_s,
-            max_col=3,
-        )
-        cats_ref_s = Reference(
-            ws_sales,
-            min_col=1,
-            min_row=table_start_s + 1,
-            max_row=table_end_s,
-        )
-        chart_s.add_data(data_ref_s, titles_from_data=True)
-        chart_s.set_categories(cats_ref_s)
-        chart_s.height = 11
-        chart_s.width = 22
-        ws_sales.add_chart(chart_s, f"F{table_start_s}")
-
-        curr_row_s = table_start_s + 22
-
-    # Sheet 4: Filtered Details
-    ws_details = wb.create_sheet(title="Filtered Details")
-    df_details_export = df_filtered.copy()
-    if "Date" in df_details_export.columns:
-      df_details_export["Date"] = df_details_export["Date"].astype(str)
-    for r in dataframe_to_rows(df_details_export, index=False, header=True):
-      ws_details.append(r)
-
-    # Sheet 5: Original Raw Data
-    ws_raw = wb.create_sheet(title="Original Raw Data")
-    df_raw_export = read_excel_from_bytes(act_bytes)
-    if "Date" in df_raw_export.columns:
-      df_raw_export["Date"] = df_raw_export["Date"].astype(str)
-    for r in dataframe_to_rows(df_raw_export, index=False, header=True):
-      ws_raw.append(r)
-
-    output = io.BytesIO()
-    wb.save(output)
-    excel_data = output.getvalue()
-
-    st.download_button(
-        label="📥 Download Complete Report (.xlsx)",
-        data=excel_data,
-        file_name="Meeting_Meal_Full_Charts_Report.xlsx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        ),
-    )
-  else:
-    st.info(
-        "👆 Vui lòng upload file raw data, tùy chỉnh các bộ lọc và bấm nút **✅"
-        " OK - Apply Report** để hiển thị toàn bộ báo cáo."
-    )
-
-except Exception as e:
-  st.warning(
-      "⚠️ Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
-      f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
-  )
