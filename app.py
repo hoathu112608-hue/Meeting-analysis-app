@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 import openpyxl
@@ -43,6 +44,15 @@ STAGE_COLS_DIDW = [
     "Design Win.1",
     "PO.1",
 ]
+
+
+def _norm(val) -> str:
+  if pd.isna(val):
+    return ""
+  s = str(val).strip().lower()
+  if s in ("nan", "none", "nat"):
+    return ""
+  return re.sub(r"\s+", " ", s)
 
 
 def _col_ref_to_idx(cell_ref: str) -> int:
@@ -230,10 +240,12 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
 
   if "Sector" in df_act.columns:
-    df_act = df_act[df_act["Sector"].astype(str).str.upper() == "LT"]
+    df_act = df_act[df_act["Sector"].astype(str).str.upper().str.strip() == "LT"]
 
   if "Sector" in df_didw.columns:
-    df_didw = df_didw[df_didw["Sector"].astype(str).str.upper() == "LT"]
+    df_didw = df_didw[
+        df_didw["Sector"].astype(str).str.upper().str.strip() == "LT"
+    ]
   elif "Div" in df_didw.columns:
     df_didw = df_didw[df_didw["Div"].astype(str).str.upper().str.contains("LT")]
 
@@ -246,7 +258,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   ].copy()
   df_act_clean["Date"] = pd.to_datetime(
       df_act_clean["Date"], errors="coerce"
-  )
+  ).dt.normalize()
 
   def get_act_category(t):
     t_str = str(t).lower().strip()
@@ -260,45 +272,58 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
 
   for col in STAGE_COLS_DIDW:
     if col in df_didw.columns:
-      df_didw[col] = pd.to_datetime(df_didw[col], errors="coerce")
+      df_didw[col] = pd.to_datetime(
+          df_didw[col], errors="coerce"
+      ).dt.normalize()
 
-  assigned_stages = []
+  didw_sales_pjt_dict = {}
+  didw_sales_cust_dict = {}
   didw_pjt_dict = {}
   didw_cust_dict = {}
 
   for _, didw_row in df_didw.iterrows():
-    sales = didw_row.get("Sales Member")
-    pjt = didw_row.get("Project Name")
-    cust = didw_row.get("Customer Name")
+    sales = _norm(didw_row.get("Sales Member"))
+    pjt = _norm(didw_row.get("Project Name"))
+    cust = _norm(didw_row.get("Customer Name"))
 
     stages_dates = []
     for s_name, col in zip(STAGES, STAGE_COLS_DIDW):
       d = didw_row.get(col)
       if pd.notna(d):
-        stages_dates.append((s_name, pd.to_datetime(d)))
+        stages_dates.append((s_name, pd.to_datetime(d).normalize()))
 
     if not stages_dates:
       continue
 
     item = {"stages": stages_dates}
-    if pd.notna(sales) and pd.notna(pjt):
-      didw_pjt_dict[(str(sales).strip(), str(pjt).strip())] = item
-    if pd.notna(sales) and pd.notna(cust):
-      if (str(sales).strip(), str(cust).strip()) not in didw_cust_dict:
-        didw_cust_dict[(str(sales).strip(), str(cust).strip())] = item
+    if sales and pjt and (sales, pjt) not in didw_sales_pjt_dict:
+      didw_sales_pjt_dict[(sales, pjt)] = item
+    if sales and cust and (sales, cust) not in didw_sales_cust_dict:
+      didw_sales_cust_dict[(sales, cust)] = item
+    if pjt and pjt not in didw_pjt_dict:
+      didw_pjt_dict[pjt] = item
+    if cust and cust not in didw_cust_dict:
+      didw_cust_dict[cust] = item
 
+  assigned_stages = []
   for _, act_row in df_act_clean.iterrows():
-    sales = str(act_row.get("Sales Member")).strip()
-    cust = str(act_row.get("Customer")).strip()
-    pjt = str(act_row.get("Project Name")).strip()
+    sales = _norm(act_row.get("Sales Member"))
+    cust = _norm(act_row.get("Customer"))
+    pjt = _norm(act_row.get("Project Name"))
     act_date = act_row["Date"]
 
     assigned_stage = "Non-Relevant"
 
     if pd.notna(act_date):
-      matched_item = didw_pjt_dict.get((sales, pjt))
-      if not matched_item:
-        matched_item = didw_cust_dict.get((sales, cust))
+      matched_item = None
+      if sales and pjt:
+        matched_item = didw_sales_pjt_dict.get((sales, pjt))
+      if not matched_item and sales and cust:
+        matched_item = didw_sales_cust_dict.get((sales, cust))
+      if not matched_item and pjt:
+        matched_item = didw_pjt_dict.get(pjt)
+      if not matched_item and cust:
+        matched_item = didw_cust_dict.get(cust)
 
       if matched_item:
         dates = matched_item["stages"]
@@ -410,20 +435,6 @@ try:
           (df_filtered["Date"].dt.date >= start_date)
           & (df_filtered["Date"].dt.date <= end_date)
       ]
-
-    with st.expander("🩺 Chẩn đoán nhanh lý do Non-Relevant"):
-      st.write("Tổng dòng sau lọc:", len(df_filtered))
-      st.write(
-          "Phân bố Assigned_Stage:",
-          df_filtered["Assigned_Stage"].value_counts(dropna=False),
-      )
-      st.write("Số dòng DIDW (LT):", len(df_didw_raw))
-      st.write(
-          "Khoảng ngày Date trong Activity:",
-          df_filtered["Date"].min(),
-          "->",
-          df_filtered["Date"].max(),
-      )
 
     # --- MAIN DASHBOARD ---
     col1, col2, col3 = st.columns(3)
