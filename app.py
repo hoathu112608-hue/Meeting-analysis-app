@@ -1,10 +1,12 @@
 import io
 import zipfile
 import xml.etree.ElementTree as ET
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.express as px
 from openpyxl.chart import BarChart, Reference
+from openpyxl.drawing.image import Image as XLImage
 import streamlit as st
 
 st.set_page_config(page_title="Meeting Analysis App (LT Only)", layout="wide")
@@ -275,17 +277,7 @@ def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def build_clean_bar_fig(
-    chart_df: pd.DataFrame,
-    title: str,
-    width: int | None = None,
-    height: int = 380,
-    font_scale: float = 1.0,
-):
-    base_font = max(9, int(round(12 * font_scale)))
-    title_font = max(12, int(round(16 * font_scale)))
-    text_font = max(9, int(round(11 * font_scale)))
-
+def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
     fig = px.bar(
         chart_df,
         x="Project Stage",
@@ -302,29 +294,24 @@ def build_clean_bar_fig(
     )
     fig.update_traces(
         textposition="outside",
-        textfont=dict(size=text_font, color="#1A202C"),
+        textfont=dict(size=11, color="#1A202C"),
         marker_line_width=0.5,
         marker_line_color="#FFFFFF",
     )
     max_y = int(chart_df["Count"].max()) if not chart_df.empty else 0
     y_upper = max(10, int(max_y * 1.18))
-
-    layout_kwargs = dict(
+    fig.update_layout(
         template="plotly_white",
-        font=dict(family="Arial, sans-serif", size=base_font, color="#1A202C"),
-        title=dict(text=title, font=dict(size=title_font, color="#0F172A"), x=0.01, xanchor="left"),
+        font=dict(family="Arial, sans-serif", size=12, color="#1A202C"),
+        title=dict(text=title, font=dict(size=16, color="#0F172A"), x=0.01, xanchor="left"),
         xaxis=dict(
             title="Project Stage",
-            title_font=dict(size=base_font + 1),
-            tickfont=dict(size=base_font),
             tickangle=-18,
             showgrid=False,
             linecolor="#CBD5E1",
         ),
         yaxis=dict(
             title="Frequency (Count)",
-            title_font=dict(size=base_font + 1),
-            tickfont=dict(size=base_font),
             range=[0, y_upper],
             gridcolor="#E2E8F0",
             zeroline=True,
@@ -337,17 +324,128 @@ def build_clean_bar_fig(
             y=1.02,
             xanchor="right",
             x=1.0,
-            font=dict(size=base_font),
         ),
         height=height,
         margin=dict(t=68, b=48, l=52, r=24),
         bargap=0.22,
         bargroupgap=0.08,
     )
-    if width is not None:
-        layout_kwargs["width"] = width
-    fig.update_layout(**layout_kwargs)
     return fig
+
+
+def render_styled_matplotlib_chart_png(
+    chart_df: pd.DataFrame,
+    title: str,
+    width_px: int,
+    height_px: int,
+    scale_factor: float,
+) -> bytes:
+    dpi = 150
+    fig_w = max(4.0, (width_px * scale_factor) / dpi)
+    fig_h = max(2.5, (height_px * scale_factor) / dpi)
+
+    piv = (
+        chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count")
+        .reindex(ALL_STAGES)
+        .fillna(0)
+    )
+    for c_name in ["Meeting", "Meal"]:
+        if c_name not in piv.columns:
+            piv[c_name] = 0
+    piv = piv[["Meeting", "Meal"]]
+
+    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#FFFFFF")
+
+    x = np.arange(len(ALL_STAGES))
+    bar_w = 0.36
+    m_vals = piv["Meeting"].astype(int).to_numpy()
+    meal_vals = piv["Meal"].astype(int).to_numpy()
+
+    rects1 = ax.bar(
+        x - bar_w / 2,
+        m_vals,
+        width=bar_w,
+        label="Meeting",
+        color="#2B6CB0",
+        edgecolor="#FFFFFF",
+        linewidth=0.6,
+    )
+    rects2 = ax.bar(
+        x + bar_w / 2,
+        meal_vals,
+        width=bar_w,
+        label="Meal",
+        color="#D9534F",
+        edgecolor="#FFFFFF",
+        linewidth=0.6,
+    )
+
+    label_fs = max(7.0, 8.5 * scale_factor)
+    tick_fs = max(7.5, 9.0 * scale_factor)
+    title_fs = max(10.0, 12.0 * scale_factor)
+
+    for rect in rects1:
+        h = int(rect.get_height())
+        ax.annotate(
+            f"{h}",
+            xy=(rect.get_x() + rect.get_width() / 2, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=label_fs,
+            color="#1A202C",
+            fontweight="bold",
+        )
+    for rect in rects2:
+        h = int(rect.get_height())
+        ax.annotate(
+            f"{h}",
+            xy=(rect.get_x() + rect.get_width() / 2, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=label_fs,
+            color="#1A202C",
+            fontweight="bold",
+        )
+
+    max_y = max(int(m_vals.max()) if len(m_vals) else 0, int(meal_vals.max()) if len(meal_vals) else 0)
+    ax.set_ylim(0, max(10, max_y * 1.18))
+    ax.set_xticks(x)
+    ax.set_xticklabels(ALL_STAGES, rotation=20, ha="right", fontsize=tick_fs, color="#1A202C")
+    ax.tick_params(axis="y", labelsize=tick_fs, colors="#1A202C")
+    ax.set_xlabel("Project Stage", fontsize=tick_fs + 0.5, color="#1A202C")
+    ax.set_ylabel("Frequency (Count)", fontsize=tick_fs + 0.5, color="#1A202C")
+    ax.set_title(title, loc="left", fontsize=title_fs, fontweight="bold", color="#0F172A", pad=18)
+
+    ax.yaxis.grid(True, linestyle="-", alpha=0.6, color="#E2E8F0")
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#CBD5E1")
+    ax.spines["bottom"].set_color("#CBD5E1")
+
+    ax.legend(
+        title="Activity Type",
+        frameon=False,
+        loc="upper right",
+        bbox_to_anchor=(1.0, 1.13),
+        ncol=2,
+        fontsize=tick_fs,
+        title_fontsize=tick_fs,
+    )
+
+    plt.tight_layout()
+    img_buf = io.BytesIO()
+    fig.savefig(img_buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="#FFFFFF")
+    plt.close(fig)
+    img_buf.seek(0)
+    return img_buf.getvalue()
 
 
 def sidebar_cascading_select(label: str, options_without_all: list[str], key: str) -> str:
@@ -357,141 +455,15 @@ def sidebar_cascading_select(label: str, options_without_all: list[str], key: st
     return st.sidebar.selectbox(label, opts, index=idx, key=key)
 
 
-def build_html_report(
-    figures_with_titles: list[tuple[str, object]],
-    kpi_summary: dict,
-    pivot_sales_df: pd.DataFrame,
-    export_width: int,
-    export_height: int,
-    font_scale: float,
-) -> bytes:
-    chart_blocks = []
-    for idx, (section_label, fig) in enumerate(figures_with_titles):
-        fig_copy = px.bar(
-            fig.data[0].x,
-        )
-        # Clone original figure cleanly with export dimensions & scale
-        import copy
-
-        f_exp = copy.deepcopy(fig)
-        f_exp.update_layout(
-            width=export_width,
-            height=export_height,
-            font=dict(size=max(9, int(round(12 * font_scale)))),
-            title=dict(font=dict(size=max(12, int(round(16 * font_scale))))),
-        )
-        f_exp.update_traces(textfont=dict(size=max(9, int(round(11 * font_scale)))))
-        chart_html = f_exp.to_html(full_html=False, include_plotlyjs="cdn" if idx == 0 else False)
-        chart_blocks.append(
-            f"""
-            <div class="chart-card">
-                <div class="section-tag">{section_label}</div>
-                <div class="chart-scroll">{chart_html}</div>
-            </div>
-            """
-        )
-
-    table_html = pivot_sales_df.to_html(classes="data-table", border=0)
-
-    html_doc = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>Meeting Analysis Report — LT Only</title>
-<style>
-  body {{
-    font-family: Arial, Helvetica, sans-serif;
-    margin: 24px 36px;
-    background: #F8FAFC;
-    color: #0F172A;
-  }}
-  h1 {{ margin-bottom: 4px; font-size: 24px; }}
-  .subtitle {{ color: #475569; margin-bottom: 20px; font-size: 13px; }}
-  .kpi-grid {{
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 12px;
-    margin-bottom: 24px;
-  }}
-  .kpi-box {{
-    background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 8px;
-    padding: 12px 14px;
-  }}
-  .kpi-label {{ font-size: 12px; color: #64748B; }}
-  .kpi-val {{ font-size: 20px; font-weight: 700; margin-top: 4px; color: #0F172A; }}
-  .chart-card {{
-    background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 8px;
-    padding: 14px 18px;
-    margin-bottom: 20px;
-  }}
-  .section-tag {{
-    font-size: 12px;
-    font-weight: 700;
-    color: #2B6CB0;
-    text-transform: uppercase;
-    margin-bottom: 6px;
-  }}
-  .chart-scroll {{ overflow-x: auto; }}
-  .table-card {{
-    background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 8px;
-    padding: 16px 18px;
-    overflow-x: auto;
-  }}
-  table.data-table {{
-    border-collapse: collapse;
-    width: 100%;
-    font-size: 12px;
-  }}
-  table.data-table th, table.data-table td {{
-    border: 1px solid #E2E8F0;
-    padding: 6px 8px;
-    text-align: right;
-  }}
-  table.data-table th:first-child, table.data-table td:first-child {{
-    text-align: left;
-  }}
-  table.data-table th {{
-    background: #F1F5F9;
-    font-weight: 700;
-  }}
-</style>
-</head>
-<body>
-  <h1>Meeting Analysis Report — LT Only</h1>
-  <div class="subtitle">Exported with Chart Scale: {export_width}px × {export_height}px (Font Scale: {font_scale:.2f}x)</div>
-  <div class="kpi-grid">
-    <div class="kpi-box"><div class="kpi-label">Total Projects (LT)</div><div class="kpi-val">{kpi_summary['projects']:,}</div></div>
-    <div class="kpi-box"><div class="kpi-label">Participating Sales (LT)</div><div class="kpi-val">{kpi_summary['sales']:,}</div></div>
-    <div class="kpi-box"><div class="kpi-label">Total Meetings (LT)</div><div class="kpi-val">{kpi_summary['meetings']:,}</div></div>
-    <div class="kpi-box"><div class="kpi-label">Total Meals (LT)</div><div class="kpi-val">{kpi_summary['meals']:,}</div></div>
-    <div class="kpi-box"><div class="kpi-label">Matched (9 Stages)</div><div class="kpi-val">{kpi_summary['matched']:,}</div></div>
-    <div class="kpi-box"><div class="kpi-label">Non-Relevant</div><div class="kpi-val">{kpi_summary['non_rel']:,}</div></div>
-  </div>
-  {''.join(chart_blocks)}
-  <div class="table-card">
-    <h2 style="margin-top:0; font-size:17px;">Meetings Summary by Sales Member (LT)</h2>
-    {table_html}
-  </div>
-</body>
-</html>
-"""
-    return html_doc.encode("utf-8")
-
-
-def build_excel_with_charts(
+def build_excel_with_styled_charts(
     overview_df: pd.DataFrame,
     region_charts: list[tuple[str, pd.DataFrame]],
     sales_charts: list[tuple[str, pd.DataFrame]],
     pivot_sales_df: pd.DataFrame,
     detail_df: pd.DataFrame,
-    export_width: int,
-    export_height: int,
+    base_width_px: int,
+    base_height_px: int,
+    chart_scale: float,
 ) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -510,67 +482,31 @@ def build_excel_with_charts(
         detail_df.to_excel(writer, sheet_name="Detail_Data_LT", index=False)
 
         wb = writer.book
-        ws_charts = wb.create_sheet(title="Charts_Report_LT")
-        ws_data = wb.create_sheet(title="Chart_Source_Data")
-        ws_data.append(["Scope", "Project Stage", "Meeting", "Meal"])
+        ws_charts = wb.create_sheet(title="Charts_LT")
+        ws_charts.views.sheetView[0].showGridLines = True
 
-        # Convert px to approximate Excel chart dimensions (1 px ≈ 0.75 pt; openpyxl width/height in cm)
-        chart_w_cm = max(12.0, round((export_width / 96.0) * 2.54, 2))
-        chart_h_cm = max(7.0, round((export_height / 96.0) * 2.54, 2))
-
-        all_series_blocks: list[tuple[str, pd.DataFrame]] = [("Global Overview (LT)", ov_piv)]
+        all_chart_blocks: list[tuple[str, pd.DataFrame]] = [
+            ("Global Overview (LT): Meeting & Meal Frequency by Project Stage", overview_df)
+        ]
         for reg_name, rdf in region_charts:
-            rpiv = (
-                rdf.pivot(index="Project Stage", columns="Activity_Category", values="Count")
-                .reindex(ALL_STAGES)
-                .fillna(0)
-            )
-            for col_c in ["Meeting", "Meal"]:
-                if col_c not in rpiv.columns:
-                    rpiv[col_c] = 0
-            all_series_blocks.append((f"Region: {reg_name}", rpiv[["Meeting", "Meal"]]))
-
+            all_chart_blocks.append((f"Region (LT): {reg_name}", rdf))
         for sls_name, sdf in sales_charts:
-            spiv = (
-                sdf.pivot(index="Project Stage", columns="Activity_Category", values="Count")
-                .reindex(ALL_STAGES)
-                .fillna(0)
+            all_chart_blocks.append((f"Sales Member (LT): {sls_name}", sdf))
+
+        current_row = 2
+        for chart_title, cdf in all_chart_blocks:
+            png_bytes = render_styled_matplotlib_chart_png(
+                chart_df=cdf,
+                title=chart_title,
+                width_px=base_width_px,
+                height_px=base_height_px,
+                scale_factor=chart_scale,
             )
-            for col_c in ["Meeting", "Meal"]:
-                if col_c not in spiv.columns:
-                    spiv[col_c] = 0
-            all_series_blocks.append((f"Sales: {sls_name}", spiv[["Meeting", "Meal"]]))
-
-        current_data_row = 2
-        anchor_row = 2
-        for title_txt, piv_block in all_series_blocks:
-            start_r = current_data_row
-            for st_name in ALL_STAGES:
-                m_val = int(piv_block.loc[st_name, "Meeting"])
-                meal_val = int(piv_block.loc[st_name, "Meal"])
-                ws_data.append([title_txt, st_name, m_val, meal_val])
-                current_data_row += 1
-            end_r = current_data_row - 1
-
-            bar = BarChart()
-            bar.type = "col"
-            bar.style = 10
-            bar.grouping = "clustered"
-            bar.overlap = -15
-            bar.title = title_txt
-            bar.y_axis.title = "Frequency (Count)"
-            bar.x_axis.title = "Project Stage"
-            bar.width = chart_w_cm
-            bar.height = chart_h_cm
-
-            data_ref = Reference(ws_data, min_col=3, min_row=start_r - 1, max_col=4, max_row=end_r)
-            cats_ref = Reference(ws_data, min_col=2, min_row=start_r, max_row=end_r)
-            bar.add_data(data_ref, titles_from_data=True)
-            bar.set_categories(cats_ref)
-
-            ws_charts.add_chart(bar, f"A{anchor_row}")
-            approx_rows_needed = max(18, int(round(chart_h_cm / 0.52)) + 4)
-            anchor_row += approx_rows_needed
+            xl_img = XLImage(io.BytesIO(png_bytes))
+            ws_charts.add_image(xl_img, f"B{current_row}")
+            img_h_px = xl_img.height or int(base_height_px * chart_scale)
+            approx_rows = max(18, int(round(img_h_px / 19.5)) + 3)
+            current_row += approx_rows
 
     return buf.getvalue()
 
@@ -587,7 +523,7 @@ if act_file and didw_file:
         st.error(f"Data processing error: {exc}")
         st.stop()
 
-    # --- SIDEBAR: CASCADING FILTERS (LT ONLY, NO GROUP, NO PERIOD) + OK BUTTON ---
+    # --- SIDEBAR: CASCADING FILTERS (LT ONLY, NO GROUP, NO PERIOD, NO SCALE SLIDERS) + OK BUTTON ---
     st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filters (LT Only)")
 
@@ -617,13 +553,6 @@ if act_file and didw_file:
     )
 
     ok_clicked = st.sidebar.button("OK", type="primary", use_container_width=True)
-
-    # --- SIDEBAR: CHART SCALE SETTINGS FOR DOWNLOAD & DISPLAY ---
-    st.sidebar.markdown("---")
-    st.sidebar.header("📐 Chart Download Scale")
-    chart_width = st.sidebar.slider("Chart Width (px)", min_value=600, max_value=1800, value=1100, step=50)
-    chart_height = st.sidebar.slider("Chart Height (px)", min_value=300, max_value=900, value=400, step=20)
-    font_scale = st.sidebar.slider("Text & Label Scale", min_value=0.8, max_value=1.6, value=1.0, step=0.05)
 
     current_selection = {
         "sales": sel_sales,
@@ -669,24 +598,14 @@ if act_file and didw_file:
     matched_9_f = int((df_f["Project Stage"] != "Non-Relevant").sum())
     non_rel_f = int((df_f["Project Stage"] == "Non-Relevant").sum())
 
-    kpi_dict = {
-        "projects": len(valid_projects_f),
-        "sales": len(valid_sales_f),
-        "meetings": total_meetings_f,
-        "meals": total_meals_f,
-        "matched": matched_9_f,
-        "non_rel": non_rel_f,
-    }
-
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Total Projects (LT)", f"{kpi_dict['projects']:,}")
-    k2.metric("Participating Sales (LT)", f"{kpi_dict['sales']:,}")
-    k3.metric("Total Meetings (LT)", f"{kpi_dict['meetings']:,}")
-    k4.metric("Total Meals (LT)", f"{kpi_dict['meals']:,}")
-    k5.metric("Matched (9 Stages)", f"{kpi_dict['matched']:,}")
-    k6.metric("Non-Relevant", f"{kpi_dict['non_rel']:,}")
+    k1.metric("Total Projects (LT)", f"{len(valid_projects_f):,}")
+    k2.metric("Participating Sales (LT)", f"{len(valid_sales_f):,}")
+    k3.metric("Total Meetings (LT)", f"{total_meetings_f:,}")
+    k4.metric("Total Meals (LT)", f"{total_meals_f:,}")
+    k5.metric("Matched (9 Stages)", f"{matched_9_f:,}")
+    k6.metric("Non-Relevant", f"{non_rel_f:,}")
 
-    all_rendered_figs: list[tuple[str, object]] = []
     region_chart_data: list[tuple[str, pd.DataFrame]] = []
     sales_chart_data: list[tuple[str, pd.DataFrame]] = []
 
@@ -694,15 +613,14 @@ if act_file and didw_file:
     st.markdown("---")
     st.header("🌐 1. Global Overview (LT)")
     overview_df = make_stage_chart_df(df_f)
-    fig_global = build_clean_bar_fig(
-        overview_df,
-        "Global Overview (LT): Meeting & Meal Frequency by Project Stage",
-        width=None,
-        height=chart_height,
-        font_scale=font_scale,
+    st.plotly_chart(
+        build_app_bar_fig(
+            overview_df,
+            "Global Overview (LT): Meeting & Meal Frequency by Project Stage",
+            height=400,
+        ),
+        use_container_width=True,
     )
-    st.plotly_chart(fig_global, use_container_width=True)
-    all_rendered_figs.append(("Global Overview (LT)", fig_global))
 
     # --- SECTION 2: BY REGION (LT) ---
     st.markdown("---")
@@ -714,15 +632,10 @@ if act_file and didw_file:
         for reg in regions_to_show:
             df_reg = df_f[df_f["Region"] == reg]
             reg_df = make_stage_chart_df(df_reg)
-            fig_reg = build_clean_bar_fig(
-                reg_df,
-                f"Region (LT): {reg}",
-                width=None,
-                height=chart_height,
-                font_scale=font_scale,
+            st.plotly_chart(
+                build_app_bar_fig(reg_df, f"Region (LT): {reg}", height=360),
+                use_container_width=True,
             )
-            st.plotly_chart(fig_reg, use_container_width=True)
-            all_rendered_figs.append((f"Region (LT): {reg}", fig_reg))
             region_chart_data.append((reg, reg_df))
 
     # --- SECTION 3: BY SALES MEMBER (LT) ---
@@ -735,20 +648,15 @@ if act_file and didw_file:
         for sls in sales_to_show:
             df_sls = df_f[df_f["Sales Member"] == sls]
             sls_df = make_stage_chart_df(df_sls)
-            fig_sls = build_clean_bar_fig(
-                sls_df,
-                f"Sales Member (LT): {sls}",
-                width=None,
-                height=chart_height,
-                font_scale=font_scale,
+            st.plotly_chart(
+                build_app_bar_fig(sls_df, f"Sales Member (LT): {sls}", height=360),
+                use_container_width=True,
             )
-            st.plotly_chart(fig_sls, use_container_width=True)
-            all_rendered_figs.append((f"Sales Member (LT): {sls}", fig_sls))
             sales_chart_data.append((sls, sls_df))
 
-    # --- SUMMARY TABLE & FULL DOWNLOADABLE REPORTS ---
+    # --- SUMMARY TABLE & EXCEL DOWNLOAD WITH ADJUSTABLE CHART SCALE ---
     st.markdown("---")
-    st.subheader("📋 Meetings Summary by Sales Member (LT) & Full Report Download")
+    st.subheader("📋 Meetings Summary by Sales Member (LT) & Excel Download")
     pivot_sales = (
         pd.pivot_table(
             df_f[df_f["Activity_Category"] == "Meeting"],
@@ -763,41 +671,35 @@ if act_file and didw_file:
     pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
     st.dataframe(pivot_sales, use_container_width=True)
 
+    st.markdown("#### 📐 Excel Chart Scale Settings")
+    sc1, sc2, sc3 = st.columns(3)
+    excel_chart_scale = sc1.slider(
+        "Chart Scale", min_value=0.6, max_value=2.0, value=1.0, step=0.1, key="xl_scale"
+    )
+    excel_base_w = sc2.number_input(
+        "Base Width (px)", min_value=500, max_value=2000, value=1100, step=50, key="xl_w"
+    )
+    excel_base_h = sc3.number_input(
+        "Base Height (px)", min_value=250, max_value=1000, value=420, step=20, key="xl_h"
+    )
+
     export_cols = [c for c in df_f.columns if not c.startswith("_")]
-    excel_bytes = build_excel_with_charts(
+    excel_bytes = build_excel_with_styled_charts(
         overview_df=overview_df,
         region_charts=region_chart_data,
         sales_charts=sales_chart_data,
         pivot_sales_df=pivot_sales,
         detail_df=df_f[export_cols],
-        export_width=chart_width,
-        export_height=chart_height,
-    )
-    html_report_bytes = build_html_report(
-        figures_with_titles=all_rendered_figs,
-        kpi_summary=kpi_dict,
-        pivot_sales_df=pivot_sales,
-        export_width=chart_width,
-        export_height=chart_height,
-        font_scale=font_scale,
+        base_width_px=int(excel_base_w),
+        base_height_px=int(excel_base_h),
+        chart_scale=float(excel_chart_scale),
     )
 
-    dl1, dl2 = st.columns(2)
-    with dl1:
-        st.download_button(
-            label="📥 Download Excel Report with Charts (.xlsx)",
-            data=excel_bytes,
-            file_name="Meeting_Stage_Report_LT_Only.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-    with dl2:
-        st.download_button(
-            label="🌐 Download Full Visual Report (.html)",
-            data=html_report_bytes,
-            file_name="Meeting_Stage_Visual_Report_LT_Only.html",
-            mime="text/html",
-            use_container_width=True,
-        )
+    st.download_button(
+        label="📥 Download Excel Report with Charts (.xlsx)",
+        data=excel_bytes,
+        file_name="Meeting_Stage_Report_LT_Only.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 else:
     st.info("👈 Please upload both **Activity Detail (.xlsx)** and **DIDW (.xlsx)** in the left sidebar.")
