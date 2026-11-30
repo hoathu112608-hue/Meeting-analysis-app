@@ -1,10 +1,6 @@
 streamlit
 pandas
+numpy
 plotly
 openpyxl
-xlrd
-python-calamine
-pyxlsb
-lxml
-beautifulsoup4
-html5lib
+matplotlib
