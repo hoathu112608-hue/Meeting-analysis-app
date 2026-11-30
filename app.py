@@ -209,11 +209,11 @@ def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 380):
     return fig
 
 
-def sidebar_cascading_select(label: str, options_without_all: list[str], key: str) -> str:
+def safe_selectbox(label: str, options_without_all: list[str], key: str) -> str:
     opts = ["All"] + sorted(options_without_all)
     current = st.session_state.get(key, "All")
     idx = opts.index(current) if current in opts else 0
-    return st.sidebar.selectbox(label, opts, index=idx, key=key)
+    return st.selectbox(label, opts, index=idx, key=key)
 
 
 # --- SIDEBAR: INPUT RAW DATA ---
@@ -260,68 +260,53 @@ if act_file and didw_file:
     by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
     df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
 
-    # --- SIDEBAR: CASCADING FILTERS + OK BUTTON ---
-    st.sidebar.markdown("---")
+    # --- SIDEBAR: CASCADING FILTERS ---
     st.sidebar.header("🔍 Filters")
 
+    # 1. Sales Member trước để lọc động Region & Project Name tương ứng
     all_sales = [v for v in df_act["Sales Member"].dropna().unique() if str(v).strip() != ""]
-    sel_sales = sidebar_cascading_select("Sales Member", all_sales, key="sb_sales")
+    sel_sales = safe_selectbox("Sales Member", all_sales, key="flt_sales")
 
-    scope_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
-    all_groups = [v for v in scope_sales["Group"].dropna().unique() if str(v).strip() != ""]
-    sel_group = sidebar_cascading_select("Group", all_groups, key="sb_group")
+    scope_by_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
 
-    scope_group = scope_sales if sel_group == "All" else scope_sales[scope_sales["Group"] == sel_group]
-    valid_regions = [v for v in scope_group["Region"].dropna().unique() if str(v).strip() != ""]
-    sel_region = sidebar_cascading_select("Region", valid_regions, key="sb_region")
+    all_groups = [v for v in scope_by_sales["Group"].dropna().unique() if str(v).strip() != ""]
+    sel_group = safe_selectbox("Group", all_groups, key="flt_group")
 
-    scope_region = scope_group if sel_region == "All" else scope_group[scope_group["Region"] == sel_region]
-    valid_projects = [v for v in scope_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
-    sel_pjt = sidebar_cascading_select("Project Name", valid_projects, key="sb_pjt")
+    scope_by_sales_group = scope_by_sales if sel_group == "All" else scope_by_sales[scope_by_sales["Group"] == sel_group]
 
-    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="sb_period")
+    # Region chỉ hiện vùng tương ứng với Sales (và Group) đã chọn
+    valid_regions = [v for v in scope_by_sales_group["Region"].dropna().unique() if str(v).strip() != ""]
+    sel_region = safe_selectbox("Region", valid_regions, key="flt_region")
+
+    scope_by_region = scope_by_sales_group if sel_region == "All" else scope_by_sales_group[scope_by_sales_group["Region"] == sel_region]
+
+    # Project Name chỉ hiện project tương ứng với Sales / Group / Region đã chọn
+    valid_projects = [v for v in scope_by_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
+    sel_pjt = safe_selectbox("Project Name", valid_projects, key="flt_pjt")
+
+    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="flt_period")
 
     valid_d = df_act["_act_date"].dropna()
     d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
     d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
-    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="sb_start")
-    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="sb_end")
+    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="flt_start")
+    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="flt_end")
 
-    ok_clicked = st.sidebar.button("OK", type="primary", use_container_width=True)
-
-    current_selection = {
-        "sales": sel_sales,
-        "group": sel_group,
-        "region": sel_region,
-        "project": sel_pjt,
-        "period": sel_period,
-        "start": sel_start,
-        "end": sel_end,
-    }
-
-    if "applied_filters" not in st.session_state or ok_clicked:
-        st.session_state["applied_filters"] = current_selection
-
-    applied = st.session_state["applied_filters"]
-
-    # Áp dụng bộ lọc theo trạng thái đã bấm OK
+    # Áp dụng bộ lọc trực tiếp (cập nhật ngay khi đổi filter)
     df_f = df_act.copy()
-    if applied["sales"] != "All":
-        df_f = df_f[df_f["Sales Member"] == applied["sales"]]
-    if applied["group"] != "All":
-        df_f = df_f[df_f["Group"] == applied["group"]]
-    if applied["region"] != "All":
-        df_f = df_f[df_f["Region"] == applied["region"]]
-    if applied["project"] != "All":
-        df_f = df_f[df_f["Display Project Name"] == applied["project"]]
-    if applied["period"] != "All":
-        df_f = df_f[df_f["Period"] == applied["period"]]
+    if sel_sales != "All":
+        df_f = df_f[df_f["Sales Member"] == sel_sales]
+    if sel_group != "All":
+        df_f = df_f[df_f["Group"] == sel_group]
+    if sel_region != "All":
+        df_f = df_f[df_f["Region"] == sel_region]
+    if sel_pjt != "All":
+        df_f = df_f[df_f["Display Project Name"] == sel_pjt]
+    if sel_period != "All":
+        df_f = df_f[df_f["Period"] == sel_period]
     df_f = df_f[
         (df_f["_act_date"].isna())
-        | (
-            (df_f["_act_date"] >= pd.to_datetime(applied["start"]))
-            & (df_f["_act_date"] <= pd.to_datetime(applied["end"]))
-        )
+        | ((df_f["_act_date"] >= pd.to_datetime(sel_start)) & (df_f["_act_date"] <= pd.to_datetime(sel_end)))
     ]
 
     # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
