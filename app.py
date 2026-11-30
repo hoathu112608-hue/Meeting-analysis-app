@@ -164,7 +164,6 @@ def process_datasets(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
     df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
     df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
 
-    # Xây dựng interval theo dự án & khách hàng
     didw_cust_keys = (
         df_didw_raw["Customer Name"].apply(norm_text).tolist()
         if "Customer Name" in df_didw_raw.columns
@@ -337,71 +336,15 @@ if act_file and didw_file:
         )
     ]
 
-    # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
+    # --- KHỐI THÔNG TIN TỔNG QUAN (KPI SUMMARY) ---
     st.markdown("---")
-    st.header("🌐 1. Tổng quan cả LT (Global Overview)")
-    overview_df = make_stage_chart_df(df_f)
-    st.plotly_chart(
-        plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=400),
-        use_container_width=True,
-    )
-
-    # --- SECTION 2: BREAKDOWN BY REGION ---
-    st.markdown("---")
-    st.header("🌍 2. Tần suất theo từng Region")
-    regions_to_show = sorted([r for r in df_f["Region"].unique() if str(r).strip() != ""])
-    if not regions_to_show:
-        st.info("Không có dữ liệu Region theo bộ lọc hiện tại.")
-    else:
-        for reg in regions_to_show:
-            df_reg = df_f[df_f["Region"] == reg]
-            st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=340),
-                use_container_width=True,
-            )
-
-    # --- SECTION 3: BREAKDOWN BY SALES MEMBER ---
-    st.markdown("---")
-    st.header("👤 3. Tần suất theo từng Sales Member")
-    sales_to_show = sorted([s for s in df_f["Sales Member"].unique() if str(s).strip() != ""])
-    if not sales_to_show:
-        st.info("Không có dữ liệu Sales Member theo bộ lọc hiện tại.")
-    else:
-        for sls in sales_to_show:
-            df_sls = df_f[df_f["Sales Member"] == sls]
-            st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=340),
-                use_container_width=True,
-            )
-
-    # --- BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
-    st.markdown("---")
-    st.subheader("📋 Bảng tổng hợp Meeting theo Sales Member & Download Excel")
-    pivot_sales = pd.pivot_table(
-        df_f[df_f["Activity_Category"] == "Meeting"],
-        values="Type",
-        index="Sales Member",
-        columns="Project Stage",
-        aggfunc="count",
-        fill_value=0,
-    ).reindex(columns=ALL_STAGES, fill_value=0)
-    pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
-    st.dataframe(pivot_sales, use_container_width=True)
-
-    out_buf = io.BytesIO()
-    with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
-        overview_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
-            writer, sheet_name="Summary_Stages"
-        )
-        pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales")
-        export_cols = [c for c in df_f.columns if not c.startswith("_")]
-        df_f[export_cols].to_excel(writer, sheet_name="Detail_Data", index=False)
-
-    st.download_button(
-        label="📥 Download Báo Cáo Excel (.xlsx)",
-        data=out_buf.getvalue(),
-        file_name="Meeting_Stage_Report_LT.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-else:
-    st.info("👈 Upload đủ 2 file **Activity Detail (.xlsx)** và **DIDW (.xlsx)** ở thanh bên trái.")
+    st.subheader("📌 Tổng quan số liệu (Summary)")
+    valid_projects_f = [
+        p for p in df_f["Project Name"].dropna().unique() if str(p).strip() != ""
+    ]
+    valid_sales_f = [
+        s for s in df_f["Sales Member"].dropna().unique() if str(s).strip() not in ("", "Unassigned")
+    ]
+    total_meetings_f = int((df_f["Activity_Category"] == "Meeting").sum())
+    total_meals_f = int((df_f["Activity_Category"] == "Meal").sum())
+    total_activities_
