@@ -45,17 +45,7 @@ STAGE_COLS_DIDW = [
 ]
 
 
-def _get_bytes_and_name(file_input):
-  if isinstance(file_input, str):
-    if not os.path.exists(file_input):
-      raise FileNotFoundError(f"Không tìm thấy file: {file_input}")
-    with open(file_input, "rb") as f:
-      return f.read(), file_input
-  return file_input.getvalue(), getattr(file_input, "name", "uploaded_file")
-
-
 def _col_ref_to_idx(cell_ref: str) -> int:
-  """Chuyển mã ô như 'A1', 'AB12' thành chỉ số cột (0-based)."""
   letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
   idx = 0
   for ch in letters:
@@ -64,20 +54,19 @@ def _col_ref_to_idx(cell_ref: str) -> int:
 
 
 def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
-  """Đọc trực tiếp sharedStrings.xml và sheet*.xml bên trong file ZIP (.xlsx)
-
-  khi cấu trúc workbook/rels bị thiếu hoặc lệch chuẩn khiến pandas/openpyxl từ chối.
-  """
   with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
     names = zf.namelist()
     sheet_files = sorted(
-        [n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")],
+        [
+            n
+            for n in names
+            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        ],
         key=lambda x: x,
     )
     if not sheet_files:
       raise ValueError("Không tìm thấy sheet XML nào trong file ZIP")
 
-    # Đọc sharedStrings nếu có
     shared_strings = []
     if "xl/sharedStrings.xml" in names:
       ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
@@ -142,7 +131,6 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
       dense_rows = [
           [r.get(i, None) for i in range(max_col)] for r in parsed_rows
       ]
-      # Tìm dòng đầu tiên có nhiều cột không rỗng làm header
       header_idx = 0
       best_header_cnt = -1
       for idx_r, r_vals in enumerate(dense_rows[:10]):
@@ -153,7 +141,11 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
 
       raw_headers = dense_rows[header_idx]
       headers = [
-          (str(h).strip() if h is not None and str(h).strip() != "" else f"Col_{i}")
+          (
+              str(h).strip()
+              if h is not None and str(h).strip() != ""
+              else f"Col_{i}"
+          )
           for i, h in enumerate(raw_headers)
       ]
       data_rows = dense_rows[header_idx + 1 :]
@@ -169,120 +161,81 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
     return best_df
 
 
-def _read_spreadsheet_xml(raw_bytes):
-  root = ET.fromstring(raw_bytes)
-  ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
-  rows = []
-  for row in root.findall(".//ss:Worksheet[1]//ss:Table/ss:Row", ns):
-    vals = []
-    for cell in row.findall("ss:Cell", ns):
-      data_el = cell.find("ss:Data", ns)
-      vals.append(data_el.text if data_el is not None else None)
-    if any(v is not None for v in vals):
-      rows.append(vals)
-  if len(rows) < 2:
-    raise ValueError("Không đủ dòng dữ liệu trong XML")
-  header = [str(h).strip() if h is not None else "" for h in rows[0]]
-  data_rows = rows[1:]
-  max_len = len(header)
-  normalized = [
-      (r + [None] * (max_len - len(r)))[:max_len] for r in data_rows
-  ]
-  return pd.DataFrame(normalized, columns=header)
+def _to_bytes(file_source) -> bytes:
+  if isinstance(file_source, bytes):
+    return file_source
+  if isinstance(file_source, str):
+    if not os.path.exists(file_source):
+      raise FileNotFoundError(f"Không tìm thấy file: {file_source}")
+    with open(file_source, "rb") as f:
+      return f.read()
+  return file_source.getvalue()
 
 
 @st.cache_data(show_spinner=False)
-def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
-  errors = []
+def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
+  # 1. Đọc chuẩn bằng pandas / openpyxl
+  try:
+    df = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+    if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
+      return df
+  except Exception:
+    pass
 
-  # 1. Thử calamine (nhanh và chịu lỗi cấu trúc .xlsx tốt hơn openpyxl)
+  # 2. Thử calamine nếu có cài
   try:
     df = pd.read_excel(io.BytesIO(raw_bytes), engine="calamine")
     if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
       return df
-  except Exception as e:
-    errors.append(f"calamine: {e}")
+  except Exception:
+    pass
 
-  # 2. Thử openpyxl từng sheet
-  try:
-    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-    for sheet_name in wb.sheetnames:
-      df = pd.read_excel(
-          io.BytesIO(raw_bytes), sheet_name=sheet_name, engine="openpyxl"
-      )
-      if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
-        return df
-  except Exception as e:
-    errors.append(f"openpyxl: {e}")
-
-  # 3. Đọc trực tiếp ZIP/XML bên trong file .xlsx khi thiếu/lệch workbook.xml hoặc .rels
+  # 3. Đọc thẳng sheet XML bên trong file ZIP (.xlsx) khi thiếu/lệch workbook.xml hoặc .rels
   if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
-    try:
-      df = _read_xlsx_zip_raw(raw_bytes)
-      if isinstance(df, pd.DataFrame) and not df.empty:
-        return df
-    except Exception as e:
-      errors.append(f"zip_xml: {e}")
+    return _read_xlsx_zip_raw(raw_bytes)
 
-  # 4. Thử các engine Excel khác (.xls / .xlsb)
+  # 4. Thử các định dạng khác (.xls / html / csv)
   for eng in ("xlrd", "pyxlsb"):
     try:
-      df = pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
-      if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
-        return df
-    except Exception as e:
-      errors.append(f"{eng}: {e}")
+      return pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
+    except Exception:
+      continue
 
-  # 5. SpreadsheetML (.xml)
-  try:
-    df = _read_spreadsheet_xml(raw_bytes)
-    if isinstance(df, pd.DataFrame) and not df.empty:
-      return df
-  except Exception as e:
-    errors.append(f"xml: {e}")
-
-  # 6. Bảng HTML
   try:
     tables = pd.read_html(io.BytesIO(raw_bytes))
     if tables:
       return max(tables, key=lambda t: t.shape[0] * t.shape[1])
-  except Exception as e:
-    errors.append(f"html: {e}")
+  except Exception:
+    pass
 
-  # 7. CSV / TSV
-  for enc in (
-      "utf-8-sig",
-      "utf-8",
-      "cp949",
-      "euc-kr",
-      "cp1252",
-      "latin1",
-      "utf-16",
-  ):
+  for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "cp1252", "latin1"):
     for sep in ("\t", ",", ";", "|"):
       try:
         df = pd.read_csv(
             io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
         )
-        if df.shape[1] > 1 and len(df) > 0:
+        if df.shape[1] > 1:
           return df
       except Exception:
         continue
 
-  detail_msg = " | ".join(errors) if errors else "Không rõ nguyên nhân"
-  raise ValueError(f"Không thể đọc file '{file_name}' -> {detail_msg}")
+  raise ValueError(
+      "Excel file format cannot be determined, you must specify an engine"
+      " manually."
+  )
+
+
+def read_excel_safely(file_source) -> pd.DataFrame:
+  return read_excel_from_bytes(_to_bytes(file_source))
 
 
 @st.cache_data(show_spinner=False)
-def process_data(
-    act_bytes: bytes, act_name: str, didw_bytes: bytes, didw_name: str
-):
-  df_act_raw = read_flexible_from_bytes(act_bytes, act_name)
-  df_didw = read_flexible_from_bytes(didw_bytes, didw_name)
+def process_data(act_bytes: bytes, didw_bytes: bytes):
+  df_act = read_excel_from_bytes(act_bytes)
+  df_didw = read_excel_from_bytes(didw_bytes)
 
-  df_act = df_act_raw.copy()
-  df_act.columns = [str(c).strip(".").strip() for c in df_act.columns]
-  df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
+  df_act.columns = [c.strip(".").strip() for c in df_act.columns]
+  df_didw.columns = [c.strip(".").strip() for c in df_didw.columns]
 
   if "Sector" in df_act.columns:
     df_act = df_act[df_act["Sector"].astype(str).str.upper() == "LT"]
@@ -297,7 +250,7 @@ def process_data(
   valid_types = meeting_types + meal_types
 
   df_act_clean = df_act[
-      df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
+      df_act["Type"].astype(str).str.lower().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = pd.to_datetime(
       df_act_clean["Date"], errors="coerce"
@@ -305,7 +258,9 @@ def process_data(
 
   def get_act_category(t):
     t_str = str(t).lower().strip()
-    return "Meal" if t_str in meal_types else "Meeting"
+    if t_str in meal_types:
+      return "Meal"
+    return "Meeting"
 
   df_act_clean["Activity_Category"] = df_act_clean["Type"].apply(
       get_act_category
@@ -367,56 +322,42 @@ def process_data(
     assigned_stages.append(assigned_stage)
 
   df_act_clean["Assigned_Stage"] = assigned_stages
-  return df_act_clean, df_didw, df_act_raw
+  return df_act_clean, df_didw
 
 
 st.sidebar.header("📁 Upload Raw Data")
 uploaded_act = st.sidebar.file_uploader(
-    "Upload Activity Detail (.xlsx)", type=["xlsx", "xls", "xlsb", "csv", "xml"]
+    "Upload Activity Detail (.xlsx)", type=["xlsx"]
 )
-uploaded_didw = st.sidebar.file_uploader(
-    "Upload DIDW (.xlsx)", type=["xlsx", "xls", "xlsb", "csv", "xml"]
-)
+uploaded_didw = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
-show_debug = st.sidebar.checkbox("🔬 Xem header raw của file", value=False)
-if show_debug:
-  if uploaded_act is not None:
-    p_act = uploaded_act.getvalue()[:200]
-    st.sidebar.caption("Activity Detail (200 bytes đầu):")
-    st.sidebar.code(str(p_act))
-  if uploaded_didw is not None:
-    p_didw = uploaded_didw.getvalue()[:200]
-    st.sidebar.caption("DIDW (200 bytes đầu):")
-    st.sidebar.code(str(p_didw))
-
-fallback_act = "20261106_Activity Detail(Attendee included).xlsx"
-fallback_didw = "DIDW_12T (41).xlsx"
-
-act_input = (
+default_act = (
     uploaded_act
     if uploaded_act is not None
-    else (fallback_act if os.path.exists(fallback_act) else None)
+    else "20261106_Activity Detail(Attendee included).xlsx"
 )
-didw_input = (
-    uploaded_didw
-    if uploaded_didw is not None
-    else (fallback_didw if os.path.exists(fallback_didw) else None)
+default_didw = (
+    uploaded_didw if uploaded_didw is not None else "DIDW_12T (41).xlsx"
 )
 
-if act_input is None or didw_input is None:
+if isinstance(default_act, str) and not os.path.exists(default_act):
   st.info(
-      "👆 Vui lòng upload đầy đủ cả 2 file (`Activity Detail` và `DIDW`) ở thanh"
-      " bên trái để bắt đầu."
+      "👆 Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
+      " ở thanh bên trái."
+  )
+  st.stop()
+
+if isinstance(default_didw, str) and not os.path.exists(default_didw):
+  st.info(
+      "👆 Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
+      " ở thanh bên trái."
   )
   st.stop()
 
 try:
-  act_bytes, act_name = _get_bytes_and_name(act_input)
-  didw_bytes, didw_name = _get_bytes_and_name(didw_input)
-
-  df_processed, df_didw_raw, df_act_original = process_data(
-      act_bytes, act_name, didw_bytes, didw_name
-  )
+  act_bytes = _to_bytes(default_act)
+  didw_bytes = _to_bytes(default_didw)
+  df_processed, df_didw_raw = process_data(act_bytes, didw_bytes)
 
   st.sidebar.markdown("---")
   st.sidebar.header("🔍 Filters")
@@ -444,13 +385,8 @@ try:
   )
   selected_pjt = st.sidebar.selectbox("Project Name", pjt_list)
 
-  valid_dates = df_processed["Date"].dropna()
-  if valid_dates.empty:
-    st.warning("Không tìm thấy cột ngày hợp lệ trong dữ liệu Activity Detail.")
-    st.stop()
-
-  min_date = valid_dates.min().date()
-  max_date = valid_dates.max().date()
+  min_date = df_processed["Date"].min().date()
+  max_date = df_processed["Date"].max().date()
 
   st.sidebar.markdown("---")
   st.sidebar.markdown("📅 **Period**")
@@ -478,14 +414,17 @@ try:
           & (df_filtered["Date"].dt.date <= end_date)
       ]
 
+    # --- MAIN DASHBOARD ---
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Filtered Activities (LT)", len(df_filtered))
     col2.metric("Participating Sales", df_filtered["Sales Member"].nunique())
     col3.metric("Total Projects", df_filtered["Project Name"].nunique())
 
     st.markdown("---")
+
     categories_order = STAGES + ["Non-Relevant"]
 
+    # 1. Global Overview (LT / All Region)
     st.subheader(
         "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
     )
@@ -522,6 +461,7 @@ try:
     )
     st.plotly_chart(fig_global, use_container_width=True, key="global_chart")
 
+    # 2. Breakdown by Region
     st.subheader("🌍 Breakdown by Region (LT)")
     regions = sorted(df_filtered["Region"].dropna().unique().tolist())
     region_data_dict = {}
@@ -568,6 +508,7 @@ try:
     else:
       st.info("No region data available.")
 
+    # 3. Breakdown by Sales Member
     st.subheader("👤 Breakdown by Sales Member (LT)")
     sales_members = sorted(df_filtered["Sales Member"].dropna().unique().tolist())
     sales_data_dict = {}
@@ -618,8 +559,10 @@ try:
     st.subheader("📋 Detailed Data Table")
     st.dataframe(df_filtered, use_container_width=True)
 
+    # --- EXCEL EXPORT CHUYÊN NGHIỆP: CHỐNG CHỒNG CHÉO BIỂU ĐỒ ---
     wb = openpyxl.Workbook()
 
+    # Sheet 1: Global Summary & Chart
     ws_global = wb.active
     ws_global.title = "Global Summary"
     for r in dataframe_to_rows(df_global_plot, index=False, header=True):
@@ -631,6 +574,7 @@ try:
     chart_global.title = "Global Overview: Meeting & Meal by Stage"
     chart_global.y_axis.title = "Count"
     chart_global.x_axis.title = "Project Stage"
+
     chart_global.dataLabels = openpyxl.chart.label.DataLabelList()
     chart_global.dataLabels.showVal = True
     chart_global.dataLabels.showCatName = False
@@ -648,6 +592,7 @@ try:
     chart_global.width = 24
     ws_global.add_chart(chart_global, "F2")
 
+    # Sheet 2: Region Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if region_data_dict:
       ws_region = wb.create_sheet(title="Region Breakdown")
       curr_row = 1
@@ -666,6 +611,7 @@ try:
         chart_r.title = f"Region: {reg}"
         chart_r.y_axis.title = "Count"
         chart_r.x_axis.title = "Project Stage"
+
         chart_r.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_r.dataLabels.showVal = True
         chart_r.dataLabels.showCatName = False
@@ -689,8 +635,10 @@ try:
         chart_r.height = 11
         chart_r.width = 22
         ws_region.add_chart(chart_r, f"F{table_start_row}")
+
         curr_row = table_start_row + 22
 
+    # Sheet 3: Sales Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if sales_data_dict:
       ws_sales = wb.create_sheet(title="Sales Breakdown")
       curr_row_s = 1
@@ -709,6 +657,7 @@ try:
         chart_s.title = f"Sales: {sales_m}"
         chart_s.y_axis.title = "Count"
         chart_s.x_axis.title = "Project Stage"
+
         chart_s.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_s.dataLabels.showVal = True
         chart_s.dataLabels.showCatName = False
@@ -732,8 +681,10 @@ try:
         chart_s.height = 11
         chart_s.width = 22
         ws_sales.add_chart(chart_s, f"F{table_start_s}")
+
         curr_row_s = table_start_s + 22
 
+    # Sheet 4: Filtered Details
     ws_details = wb.create_sheet(title="Filtered Details")
     df_details_export = df_filtered.copy()
     if "Date" in df_details_export.columns:
@@ -741,8 +692,9 @@ try:
     for r in dataframe_to_rows(df_details_export, index=False, header=True):
       ws_details.append(r)
 
+    # Sheet 5: Original Raw Data
     ws_raw = wb.create_sheet(title="Original Raw Data")
-    df_raw_export = df_act_original.copy()
+    df_raw_export = read_excel_from_bytes(act_bytes)
     if "Date" in df_raw_export.columns:
       df_raw_export["Date"] = df_raw_export["Date"].astype(str)
     for r in dataframe_to_rows(df_raw_export, index=False, header=True):
@@ -768,6 +720,6 @@ try:
 
 except Exception as e:
   st.warning(
-      "⚠️ Vui lòng upload đầy đủ cả 2 file (`Activity Detail` và `DIDW`)"
+      "⚠️ Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
       f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
   )
