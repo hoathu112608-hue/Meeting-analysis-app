@@ -8,7 +8,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Meeting Analysis App", layout="wide")
 st.title("📊 Meeting Analysis App")
-st.caption("Tần suất Meeting & Meal theo từng Sales qua 9 giai đoạn dự án (khối Plan) và Non-Relevant")
+st.caption("Báo cáo tần suất Meeting & Meal của từng Sales qua 9 giai đoạn dự án (khối Plan) và Non-Relevant")
 
 STAGES_9 = [
     "Chance",
@@ -183,7 +183,33 @@ def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> str:
     return "Non-Relevant"
 
 
-# --- SIDEBAR: UPLOAD RAW DATA ---
+def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
+    grp = df_sub.groupby(["Project Stage", "Activity_Category"]).size().reset_index(name="Count")
+    full_idx = pd.MultiIndex.from_product(
+        [ALL_STAGES, ["Meeting", "Meal"]],
+        names=["Project Stage", "Activity_Category"],
+    )
+    return grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
+
+
+def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 440):
+    fig = px.bar(
+        chart_df,
+        x="Project Stage",
+        y="Count",
+        color="Activity_Category",
+        barmode="group",
+        text="Count",
+        category_orders={"Project Stage": ALL_STAGES},
+        color_discrete_map={"Meeting": "#4C78A8", "Meal": "#E45756"},
+        title=title,
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Count", height=height)
+    return fig
+
+
+# --- SIDEBAR: INPUT RAW DATA & FILTERS ---
 st.sidebar.header("📂 Input Raw Data")
 act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xlsx"])
 didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
@@ -219,56 +245,109 @@ if act_file and didw_file:
     if "Group" not in df_act.columns:
         df_act["Group"] = "All"
     df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
-
-    by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
-    df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
+    df_act["Sales Member"] = df_act.get("Sales Member", pd.Series("Unassigned", index=df_act.index)).fillna("Unassigned").astype(str)
+    df_act["Region"] = df_act.get("Region", pd.Series("Unassigned", index=df_act.index)).fillna("Unassigned").astype(str)
     df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
     df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
 
-    # --- SIDEBAR: FILTERS ---
+    by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
+    df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
+
+    # Bộ lọc dạng dropdown gọn gàng như ảnh gốc
     st.sidebar.header("🔍 Filters")
 
-    def select_filter(label: str, col: str, df_in: pd.DataFrame) -> pd.DataFrame:
-        vals = sorted([v for v in df_in[col].dropna().unique().tolist() if str(v).strip() != ""])
-        chosen = st.sidebar.multiselect(label, options=vals, default=vals)
-        if not chosen:
-            return df_in.iloc[0:0]
-        return df_in[df_in[col].isin(chosen)]
+    def dropdown_filter(label: str, col: str, df_in: pd.DataFrame) -> pd.DataFrame:
+        opts = ["All"] + sorted([v for v in df_in[col].dropna().unique().tolist() if str(v).strip() != ""])
+        chosen = st.sidebar.selectbox(label, options=opts, index=0)
+        if chosen == "All":
+            return df_in
+        return df_in[df_in[col] == chosen]
+
+    with st.sidebar.form("filter_form"):
+        sales_opts = ["All"] + sorted(df_act["Sales Member"].unique().tolist())
+        sel_sales = st.selectbox("Sales Member", sales_opts, index=0)
+
+        group_opts = ["All"] + sorted(df_act["Group"].unique().tolist())
+        sel_group = st.selectbox("Group", group_opts, index=0)
+
+        region_opts = ["All"] + sorted(df_act["Region"].unique().tolist())
+        sel_region = st.selectbox("Region", region_opts, index=0)
+
+        pjt_opts = ["All"] + sorted(df_act["Display Project Name"].unique().tolist())
+        sel_pjt = st.selectbox("Project Name", pjt_opts, index=0)
+
+        period_opts = ["All", "Q1", "Q2", "Q3", "Q4"]
+        sel_period = st.selectbox("Period", period_opts, index=0)
+
+        valid_d = df_act["_act_date"].dropna()
+        d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
+        d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
+        sel_start = st.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max)
+        sel_end = st.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max)
+
+        apply_btn = st.form_submit_button("✅ OK - Apply Report")
 
     df_f = df_act.copy()
-    if "Sales Member" in df_f.columns:
-        df_f = select_filter("Sales Member", "Sales Member", df_f)
-    df_f = select_filter("Group", "Group", df_f)
-    if "Region" in df_f.columns:
-        df_f = select_filter("Region", "Region", df_f)
-    df_f = select_filter("Project Name", "Display Project Name", df_f)
-    df_f = select_filter("Period", "Period", df_f)
+    if sel_sales != "All":
+        df_f = df_f[df_f["Sales Member"] == sel_sales]
+    if sel_group != "All":
+        df_f = df_f[df_f["Group"] == sel_group]
+    if sel_region != "All":
+        df_f = df_f[df_f["Region"] == sel_region]
+    if sel_pjt != "All":
+        df_f = df_f[df_f["Display Project Name"] == sel_pjt]
+    if sel_period != "All":
+        df_f = df_f[df_f["Period"] == sel_period]
+    df_f = df_f[
+        (df_f["_act_date"].isna())
+        | ((df_f["_act_date"] >= pd.to_datetime(sel_start)) & (df_f["_act_date"] <= pd.to_datetime(sel_end)))
+    ]
 
-    # --- CHART ---
+    # --- 1. BIỂU ĐỒ TỔNG QUAN THEO STAGE ---
     st.subheader("📈 Tần suất Meeting & Meal theo Stage")
-    grp = df_f.groupby(["Project Stage", "Activity_Category"]).size().reset_index(name="Count")
-    full_idx = pd.MultiIndex.from_product(
-        [ALL_STAGES, ["Meeting", "Meal"]],
-        names=["Project Stage", "Activity_Category"],
+    overview_df = make_stage_chart_df(df_f)
+    st.plotly_chart(
+        plot_stage_bar(overview_df, "Global Overview: Meeting & Meal Frequency by Project Stage", height=440),
+        use_container_width=True,
     )
-    chart_df = grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
 
-    fig = px.bar(
-        chart_df,
-        x="Project Stage",
-        y="Count",
-        color="Activity_Category",
-        barmode="group",
-        text="Count",
-        category_orders={"Project Stage": ALL_STAGES},
-        color_discrete_map={"Meeting": "#4C78A8", "Meal": "#E45756"},
-    )
-    fig.update_traces(textposition="outside")
-    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Số lần", height=480)
-    st.plotly_chart(fig, use_container_width=True)
+    # --- 2. BIỂU ĐỒ TẦN SUẤT THEO TỪNG SALES ---
+    st.subheader("👤 Tần suất Meeting & Meal theo từng Sales Member")
+    sales_list = sorted(df_f["Sales Member"].unique().tolist())
+    if sales_list:
+        view_mode = st.radio(
+            "Chế độ hiển thị theo Sales",
+            ["Xem từng Sales (chi tiết 9 Stage + Non-Relevant)", "So sánh tất cả Sales (Stacked / Grouped theo Stage)"],
+            horizontal=True,
+        )
+        if view_mode.startswith("Xem từng Sales"):
+            chosen_one_sales = st.selectbox("Chọn Sales Member để xem biểu đồ", sales_list, index=0)
+            df_one_sales = df_f[df_f["Sales Member"] == chosen_one_sales]
+            one_sales_df = make_stage_chart_df(df_one_sales)
+            st.plotly_chart(
+                plot_stage_bar(one_sales_df, f"Sales: {chosen_one_sales} — Meeting & Meal by Stage", height=420),
+                use_container_width=True,
+            )
+        else:
+            multi_sales_df = (
+                df_f.groupby(["Sales Member", "Project Stage", "Activity_Category"])
+                .size()
+                .reset_index(name="Count")
+            )
+            fig_sales = px.bar(
+                multi_sales_df,
+                x="Project Stage",
+                y="Count",
+                color="Sales Member",
+                facet_col="Activity_Category",
+                category_orders={"Project Stage": ALL_STAGES},
+                title="Tần suất theo từng Sales Member qua từng Stage",
+                height=480,
+            )
+            st.plotly_chart(fig_sales, use_container_width=True)
 
-    # --- BẢNG THEO SALES & DOWNLOAD EXCEL ---
-    st.subheader("📋 Tổng hợp Meeting theo Sales Member")
+    # --- 3. BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
+    st.subheader("📋 Bảng tổng hợp theo Sales Member")
     pivot_sales = pd.pivot_table(
         df_f[df_f["Activity_Category"] == "Meeting"],
         values="Type",
@@ -282,7 +361,7 @@ if act_file and didw_file:
 
     out_buf = io.BytesIO()
     with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
-        chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
+        overview_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
             writer, sheet_name="Summary_Stages"
         )
         pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales")
