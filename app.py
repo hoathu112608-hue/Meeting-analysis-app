@@ -264,21 +264,122 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
     return df_act, df_act_raw[orig_cols].copy()
 
 
-def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
-    grp = (
-        df_sub.groupby(["Project Stage", "Activity_Category"])
-        .size()
-        .reset_index(name="Count")
-    )
+@st.cache_data(show_spinner="Aggregating filtered report...")
+def compute_filtered_report_cached(
+    act_bytes: bytes,
+    didw_bytes: bytes,
+    sales_sel: str,
+    region_sel: str,
+    project_sel: str,
+    start_iso: str,
+    end_iso: str,
+):
+    df_act, _ = process_datasets_lt_only(act_bytes, didw_bytes)
+    df_f = df_act
+    if sales_sel != "All":
+        df_f = df_f[df_f["Sales Member"] == sales_sel]
+    if region_sel != "All":
+        df_f = df_f[df_f["Region"] == region_sel]
+    if project_sel != "All":
+        df_f = df_f[df_f["Display Project Name"] == project_sel]
+
+    s_dt = pd.to_datetime(start_iso)
+    e_dt = pd.to_datetime(end_iso)
+    df_f = df_f[
+        (df_f["_act_date"].isna())
+        | ((df_f["_act_date"] >= s_dt) & (df_f["_act_date"] <= e_dt))
+    ].copy()
+
+    valid_projects_f = [
+        p for p in df_f["Project Name"].dropna().unique() if str(p).strip() != ""
+    ]
+    valid_sales_f = [
+        s
+        for s in df_f["Sales Member"].dropna().unique()
+        if str(s).strip() not in ("", "Unassigned")
+    ]
+    total_meetings_f = int((df_f["Activity_Category"] == "Meeting").sum())
+    total_meals_f = int((df_f["Activity_Category"] == "Meal").sum())
+    matched_9_f = int((df_f["Project Stage"] != "Non-Relevant").sum())
+    non_rel_f = int((df_f["Project Stage"] == "Non-Relevant").sum())
+
+    kpis = {
+        "projects": len(valid_projects_f),
+        "sales": len(valid_sales_f),
+        "meetings": total_meetings_f,
+        "meals": total_meals_f,
+        "matched": matched_9_f,
+        "non_rel": non_rel_f,
+    }
+
     full_idx = pd.MultiIndex.from_product(
         [ALL_STAGES, ["Meeting", "Meal"]],
         names=["Project Stage", "Activity_Category"],
     )
-    return (
-        grp.set_index(["Project Stage", "Activity_Category"])
-        .reindex(full_idx, fill_value=0)
-        .reset_index()
-    )
+
+    def to_chart_df(sub: pd.DataFrame) -> pd.DataFrame:
+        grp = sub.groupby(["Project Stage", "Activity_Category"]).size()
+        return grp.reindex(full_idx, fill_value=0).reset_index(name="Count")
+
+    overview_df = to_chart_df(df_f)
+
+    regions_to_show = sorted([r for r in df_f["Region"].unique() if str(r).strip() != ""])
+    region_pairs = []
+    if len(regions_to_show) > 0:
+        reg_grp = df_f.groupby(["Region", "Project Stage", "Activity_Category"]).size()
+        reg_full = pd.MultiIndex.from_product(
+            [regions_to_show, ALL_STAGES, ["Meeting", "Meal"]],
+            names=["Region", "Project Stage", "Activity_Category"],
+        )
+        reg_all = reg_grp.reindex(reg_full, fill_value=0).reset_index(name="Count")
+        for reg in regions_to_show:
+            region_pairs.append(
+                (
+                    reg,
+                    reg_all[reg_all["Region"] == reg][
+                        ["Project Stage", "Activity_Category", "Count"]
+                    ].copy(),
+                )
+            )
+
+    sales_to_show = sorted([s for s in df_f["Sales Member"].unique() if str(s).strip() != ""])
+    sales_pairs = []
+    if len(sales_to_show) > 0:
+        sls_grp = df_f.groupby(["Sales Member", "Project Stage", "Activity_Category"]).size()
+        sls_full = pd.MultiIndex.from_product(
+            [sales_to_show, ALL_STAGES, ["Meeting", "Meal"]],
+            names=["Sales Member", "Project Stage", "Activity_Category"],
+        )
+        sls_all = sls_grp.reindex(sls_full, fill_value=0).reset_index(name="Count")
+        for sls in sales_to_show:
+            sales_pairs.append(
+                (
+                    sls,
+                    sls_all[sls_all["Sales Member"] == sls][
+                        ["Project Stage", "Activity_Category", "Count"]
+                    ].copy(),
+                )
+            )
+
+    preferred_cols = [
+        "Clean Date",
+        "Sales Member",
+        "Region",
+        "Customer.",
+        "Project Name",
+        "Type",
+        "Activity_Category",
+        "Project Stage",
+    ]
+    extra_cols = [
+        c
+        for c in df_f.columns
+        if not c.startswith("_") and c not in preferred_cols and c != "Display Project Name"
+    ]
+    raw_table_cols = [c for c in preferred_cols if c in df_f.columns] + extra_cols
+    raw_detail_df = df_f[raw_table_cols].copy()
+
+    return kpis, overview_df, region_pairs, sales_pairs, raw_detail_df
 
 
 def stage_pivot_df(chart_df: pd.DataFrame, stage_col_name: str = "Assigned_Stage") -> pd.DataFrame:
@@ -296,7 +397,7 @@ def stage_pivot_df(chart_df: pd.DataFrame, stage_col_name: str = "Assigned_Stage
     return piv
 
 
-def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
+def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
     fig = px.bar(
         chart_df,
         x="Project Stage",
@@ -325,12 +426,7 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
         font=dict(family="Inter, Arial, sans-serif", size=12, color="#1E293B"),
-        title=dict(
-            text=title,
-            font=dict(size=16, color="#0F172A"),
-            x=0.0,
-            xanchor="left",
-        ),
+        title=dict(text=title, font=dict(size=15, color="#0F172A"), x=0.0, xanchor="left"),
         xaxis=dict(
             title=dict(text="Project Stage", font=dict(size=12, color="#334155")),
             tickfont=dict(size=11, color="#1E293B"),
@@ -338,7 +434,6 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
             showgrid=False,
             showline=True,
             linecolor="#CBD5E1",
-            linewidth=1,
         ),
         yaxis=dict(
             title=dict(text="Count", font=dict(size=12, color="#334155")),
@@ -346,10 +441,8 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
             range=[0, y_upper],
             showgrid=True,
             gridcolor="#F1F5F9",
-            gridwidth=1,
             zeroline=True,
             zerolinecolor="#94A3B8",
-            zerolinewidth=1,
         ),
         legend=dict(
             title=dict(text="Activity", font=dict(size=12, color="#334155")),
@@ -358,10 +451,9 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
             y=1.03,
             xanchor="right",
             x=1.0,
-            bgcolor="rgba(255,255,255,0.8)",
         ),
         height=height,
-        margin=dict(t=76, b=54, l=56, r=24),
+        margin=dict(t=72, b=50, l=54, r=24),
         bargap=0.24,
         bargroupgap=0.1,
     )
@@ -393,9 +485,7 @@ def style_summary_table(ws, start_row: int, df_tbl: pd.DataFrame):
         cell.fill = header_fill
         cell.font = header_font
         cell.border = cell_border
-        cell.alignment = Alignment(
-            horizontal="left" if c_idx == 1 else "right", vertical="center"
-        )
+        cell.alignment = Alignment(horizontal="left" if c_idx == 1 else "right", vertical="center")
     ws.row_dimensions[start_row].height = 24
 
     for r_offset, row in enumerate(df_tbl.itertuples(index=False), start=1):
@@ -414,7 +504,6 @@ def style_summary_table(ws, start_row: int, df_tbl: pd.DataFrame):
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
 
-    # Thêm dòng Total ngay cuối bảng
     tot_row = start_row + len(df_tbl) + 1
     ws.row_dimensions[tot_row].height = 22
     c1 = ws.cell(row=tot_row, column=1, value="Total")
@@ -451,7 +540,7 @@ def add_clean_barchart_to_sheet(
     val_end_row: int,
     anchor_cell: str,
     width_cm: float = 38.0,
-    height_cm: float = 16.5,
+    height_cm: float = 17.5,
 ):
     chart = BarChart()
     chart.type = "col"
@@ -472,7 +561,9 @@ def add_clean_barchart_to_sheet(
     chart.x_axis.tickLblPos = "low"
     chart.y_axis.tickLblPos = "nextTo"
 
-    chart.legend.position = "t"
+    # Đặt legend ở dưới và overlay=False để không dính chữ lên Title
+    chart.legend.position = "b"
+    chart.legend.overlay = False
 
     chart.dataLabels = DataLabelList()
     chart.dataLabels.showVal = True
@@ -519,21 +610,28 @@ def auto_fit_columns(ws, max_col_index: int = 3):
         ws.column_dimensions[col_letter].width = max(current_w, min(36, max_len + 5))
 
 
-def build_report_excel_like_template(
-    overview_df: pd.DataFrame,
-    region_charts: list[tuple[str, pd.DataFrame]],
-    sales_charts: list[tuple[str, pd.DataFrame]],
-    filtered_details_df: pd.DataFrame,
-    original_raw_df: pd.DataFrame,
+@st.cache_data(show_spinner="Building Excel report...")
+def build_report_excel_cached(
+    act_bytes: bytes,
+    didw_bytes: bytes,
+    sales_sel: str,
+    region_sel: str,
+    project_sel: str,
+    start_iso: str,
+    end_iso: str,
 ) -> bytes:
+    _, df_orig_lt = process_datasets_lt_only(act_bytes, didw_bytes)
+    _, overview_df, region_charts, sales_charts, filtered_details_df = compute_filtered_report_cached(
+        act_bytes, didw_bytes, sales_sel, region_sel, project_sel, start_iso, end_iso
+    )
+
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         filtered_details_df.to_excel(writer, sheet_name="Filtered Details", index=False)
-        original_raw_df.to_excel(writer, sheet_name="Original Raw Data", index=False)
+        df_orig_lt.to_excel(writer, sheet_name="Original Raw Data", index=False)
 
         wb = writer.book
 
-        # 1. Global Summary
         ws_glob = wb.create_sheet(title="Global Summary")
         ws_glob.views.sheetView[0].showGridLines = True
         glob_tbl = stage_pivot_df(overview_df, "Assigned_Stage")
@@ -550,11 +648,10 @@ def build_report_excel_like_template(
             val_end_row=1 + len(glob_tbl),
             anchor_cell="E2",
             width_cm=38.0,
-            height_cm=16.5,
+            height_cm=17.5,
         )
         auto_fit_columns(ws_glob, max_col_index=3)
 
-        # 2. Region Breakdown
         ws_reg = wb.create_sheet(title="Region Breakdown")
         ws_reg.views.sheetView[0].showGridLines = True
         curr_row = 1
@@ -562,12 +659,10 @@ def build_report_excel_like_template(
             sec_cell = ws_reg.cell(row=curr_row, column=1, value=f"Region: {reg_name}")
             sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
             ws_reg.row_dimensions[curr_row].height = 24
-
             tbl_start = curr_row + 1
             rtbl = stage_pivot_df(rdf, "Assigned_Stage")
             tot_r = style_summary_table(ws_reg, start_row=tbl_start, df_tbl=rtbl)
             tbl_end = tbl_start + len(rtbl)
-
             add_clean_barchart_to_sheet(
                 ws=ws_reg,
                 title=f"Region ({reg_name}): Meeting & Meal by Stage",
@@ -580,12 +675,11 @@ def build_report_excel_like_template(
                 val_end_row=tbl_end,
                 anchor_cell=f"E{curr_row}",
                 width_cm=38.0,
-                height_cm=16.0,
+                height_cm=17.0,
             )
-            curr_row = max(tot_r + 3, curr_row + 34)
+            curr_row = max(tot_r + 3, curr_row + 35)
         auto_fit_columns(ws_reg, max_col_index=3)
 
-        # 3. Sales Breakdown
         ws_sls = wb.create_sheet(title="Sales Breakdown")
         ws_sls.views.sheetView[0].showGridLines = True
         curr_row = 1
@@ -593,12 +687,10 @@ def build_report_excel_like_template(
             sec_cell = ws_sls.cell(row=curr_row, column=1, value=f"Sales Member: {sls_name}")
             sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
             ws_sls.row_dimensions[curr_row].height = 24
-
             tbl_start = curr_row + 1
             stbl = stage_pivot_df(sdf, "Assigned_Stage")
             tot_r = style_summary_table(ws_sls, start_row=tbl_start, df_tbl=stbl)
             tbl_end = tbl_start + len(stbl)
-
             add_clean_barchart_to_sheet(
                 ws=ws_sls,
                 title=f"Sales ({sls_name}): Meeting & Meal by Stage",
@@ -611,9 +703,9 @@ def build_report_excel_like_template(
                 val_end_row=tbl_end,
                 anchor_cell=f"E{curr_row}",
                 width_cm=38.0,
-                height_cm=16.0,
+                height_cm=17.0,
             )
-            curr_row = max(tot_r + 3, curr_row + 34)
+            curr_row = max(tot_r + 3, curr_row + 35)
         auto_fit_columns(ws_sls, max_col_index=3)
 
         desired_order = [
@@ -634,8 +726,12 @@ act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xls
 didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
 if act_file and didw_file:
+    act_bytes = act_file.getvalue()
+    didw_bytes = didw_file.getvalue()
+    file_sig = (len(act_bytes), hash(act_bytes), len(didw_bytes), hash(didw_bytes))
+
     try:
-        df_act, df_orig_lt = process_datasets_lt_only(act_file.getvalue(), didw_file.getvalue())
+        df_act, _ = process_datasets_lt_only(act_bytes, didw_bytes)
     except Exception as exc:
         st.error(f"Data processing error: {exc}")
         st.stop()
@@ -675,61 +771,44 @@ if act_file and didw_file:
         "sales": sel_sales,
         "region": sel_region,
         "project": sel_pjt,
-        "start": sel_start,
-        "end": sel_end,
+        "start_iso": sel_start.isoformat(),
+        "end_iso": sel_end.isoformat(),
     }
 
-    if "applied_filters" not in st.session_state or ok_clicked:
+    if (
+        "applied_filters" not in st.session_state
+        or st.session_state.get("applied_file_sig") != file_sig
+        or ok_clicked
+    ):
         st.session_state["applied_filters"] = current_selection
+        st.session_state["applied_file_sig"] = file_sig
 
     applied = st.session_state["applied_filters"]
 
-    df_f = df_act.copy()
-    if applied["sales"] != "All":
-        df_f = df_f[df_f["Sales Member"] == applied["sales"]]
-    if applied["region"] != "All":
-        df_f = df_f[df_f["Region"] == applied["region"]]
-    if applied["project"] != "All":
-        df_f = df_f[df_f["Display Project Name"] == applied["project"]]
-    df_f = df_f[
-        (df_f["_act_date"].isna())
-        | (
-            (df_f["_act_date"] >= pd.to_datetime(applied["start"]))
-            & (df_f["_act_date"] <= pd.to_datetime(applied["end"]))
-        )
-    ]
+    kpis, overview_df, region_chart_data, sales_chart_data, raw_detail_df = compute_filtered_report_cached(
+        act_bytes=act_bytes,
+        didw_bytes=didw_bytes,
+        sales_sel=applied["sales"],
+        region_sel=applied["region"],
+        project_sel=applied["project"],
+        start_iso=applied["start_iso"],
+        end_iso=applied["end_iso"],
+    )
 
     # --- SUMMARY KPIs (LT ONLY) ---
     st.markdown("---")
     st.subheader("📌 LT Overview Summary")
-    valid_projects_f = [
-        p for p in df_f["Project Name"].dropna().unique() if str(p).strip() != ""
-    ]
-    valid_sales_f = [
-        s
-        for s in df_f["Sales Member"].dropna().unique()
-        if str(s).strip() not in ("", "Unassigned")
-    ]
-    total_meetings_f = int((df_f["Activity_Category"] == "Meeting").sum())
-    total_meals_f = int((df_f["Activity_Category"] == "Meal").sum())
-    matched_9_f = int((df_f["Project Stage"] != "Non-Relevant").sum())
-    non_rel_f = int((df_f["Project Stage"] == "Non-Relevant").sum())
-
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Total Projects (LT)", f"{len(valid_projects_f):,}")
-    k2.metric("Participating Sales (LT)", f"{len(valid_sales_f):,}")
-    k3.metric("Total Meetings (LT)", f"{total_meetings_f:,}")
-    k4.metric("Total Meals (LT)", f"{total_meals_f:,}")
-    k5.metric("Matched (9 Stages)", f"{matched_9_f:,}")
-    k6.metric("Non-Relevant", f"{non_rel_f:,}")
-
-    region_chart_data: list[tuple[str, pd.DataFrame]] = []
-    sales_chart_data: list[tuple[str, pd.DataFrame]] = []
+    k1.metric("Total Projects (LT)", f"{kpis['projects']:,}")
+    k2.metric("Participating Sales (LT)", f"{kpis['sales']:,}")
+    k3.metric("Total Meetings (LT)", f"{kpis['meetings']:,}")
+    k4.metric("Total Meals (LT)", f"{kpis['meals']:,}")
+    k5.metric("Matched (9 Stages)", f"{kpis['matched']:,}")
+    k6.metric("Non-Relevant", f"{kpis['non_rel']:,}")
 
     # --- SECTION 1: GLOBAL OVERVIEW (LT) ---
     st.markdown("---")
     st.header("🌐 1. Global Overview (LT)")
-    overview_df = make_stage_chart_df(df_f)
     st.plotly_chart(
         build_app_bar_fig(
             overview_df,
@@ -742,66 +821,41 @@ if act_file and didw_file:
     # --- SECTION 2: BY REGION (LT) ---
     st.markdown("---")
     st.header("🌍 2. Frequency by Region (LT)")
-    regions_to_show = sorted([r for r in df_f["Region"].unique() if str(r).strip() != ""])
-    if not regions_to_show:
+    if not region_chart_data:
         st.info("No LT Region data matches the current filter.")
     else:
-        for reg in regions_to_show:
-            df_reg = df_f[df_f["Region"] == reg]
-            reg_df = make_stage_chart_df(df_reg)
+        for reg, reg_df in region_chart_data:
             st.plotly_chart(
-                build_app_bar_fig(reg_df, f"Region (LT): {reg}", height=370),
+                build_app_bar_fig(reg_df, f"Region (LT): {reg}", height=360),
                 use_container_width=True,
             )
-            region_chart_data.append((reg, reg_df))
 
     # --- SECTION 3: BY SALES MEMBER (LT) ---
     st.markdown("---")
     st.header("👤 3. Frequency by Sales Member (LT)")
-    sales_to_show = sorted([s for s in df_f["Sales Member"].unique() if str(s).strip() != ""])
-    if not sales_to_show:
+    if not sales_chart_data:
         st.info("No LT Sales Member data matches the current filter.")
     else:
-        for sls in sales_to_show:
-            df_sls = df_f[df_f["Sales Member"] == sls]
-            sls_df = make_stage_chart_df(df_sls)
+        for sls, sls_df in sales_chart_data:
             st.plotly_chart(
-                build_app_bar_fig(sls_df, f"Sales Member (LT): {sls}", height=370),
+                build_app_bar_fig(sls_df, f"Sales Member (LT): {sls}", height=360),
                 use_container_width=True,
             )
-            sales_chart_data.append((sls, sls_df))
 
     # --- RAW / DETAIL DATA TABLE & EXCEL DOWNLOAD ---
     st.markdown("---")
     st.subheader("📋 Raw / Detail Data (LT) & Excel Download")
-
-    preferred_cols = [
-        "Clean Date",
-        "Sales Member",
-        "Region",
-        "Customer.",
-        "Project Name",
-        "Type",
-        "Activity_Category",
-        "Project Stage",
-    ]
-    extra_cols = [
-        c
-        for c in df_f.columns
-        if not c.startswith("_") and c not in preferred_cols and c != "Display Project Name"
-    ]
-    raw_table_cols = [c for c in preferred_cols if c in df_f.columns] + extra_cols
-    raw_detail_df = df_f[raw_table_cols].copy()
-
     st.caption(f"Showing {len(raw_detail_df):,} underlying records counted in the charts above.")
     st.dataframe(raw_detail_df, use_container_width=True, height=420)
 
-    excel_bytes = build_report_excel_like_template(
-        overview_df=overview_df,
-        region_charts=region_chart_data,
-        sales_charts=sales_chart_data,
-        filtered_details_df=raw_detail_df,
-        original_raw_df=df_orig_lt,
+    excel_bytes = build_report_excel_cached(
+        act_bytes=act_bytes,
+        didw_bytes=didw_bytes,
+        sales_sel=applied["sales"],
+        region_sel=applied["region"],
+        project_sel=applied["project"],
+        start_iso=applied["start_iso"],
+        end_iso=applied["end_iso"],
     )
 
     st.download_button(
