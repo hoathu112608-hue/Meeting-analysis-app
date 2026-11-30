@@ -584,7 +584,6 @@ try:
     chart_global.title = "Global Overview: Meeting & Meal by Stage"
     chart_global.y_axis.title = "Count"
     chart_global.x_axis.title = "Project Stage"
-
     chart_global.dataLabels = openpyxl.chart.label.DataLabelList()
     chart_global.dataLabels.showVal = True
     chart_global.dataLabels.showCatName = False
@@ -620,7 +619,6 @@ try:
         chart_r.title = f"Region: {reg}"
         chart_r.y_axis.title = "Count"
         chart_r.x_axis.title = "Project Stage"
-
         chart_r.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_r.dataLabels.showVal = True
         chart_r.dataLabels.showCatName = False
@@ -644,7 +642,6 @@ try:
         chart_r.height = 11
         chart_r.width = 22
         ws_region.add_chart(chart_r, f"F{table_start_row}")
-
         curr_row = table_start_row + 22
 
     if sales_data_dict:
@@ -665,10 +662,65 @@ try:
         chart_s.title = f"Sales: {sales_m}"
         chart_s.y_axis.title = "Count"
         chart_s.x_axis.title = "Project Stage"
-
         chart_s.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_s.dataLabels.showVal = True
         chart_s.dataLabels.showCatName = False
         chart_s.dataLabels.showSerName = False
 
         data_ref_s = Reference(
+            ws_sales,
+            min_col=2,
+            min_row=table_start_s,
+            max_row=table_end_s,
+            max_col=3,
+        )
+        cats_ref_s = Reference(
+            ws_sales,
+            min_col=1,
+            min_row=table_start_s + 1,
+            max_row=table_end_s,
+        )
+        chart_s.add_data(data_ref_s, titles_from_data=True)
+        chart_s.set_categories(cats_ref_s)
+        chart_s.height = 11
+        chart_s.width = 22
+        ws_sales.add_chart(chart_s, f"F{table_start_s}")
+        curr_row_s = table_start_s + 22
+
+    ws_details = wb.create_sheet(title="Filtered Details")
+    df_details_export = df_filtered.copy()
+    if "Date" in df_details_export.columns:
+      df_details_export["Date"] = df_details_export["Date"].astype(str)
+    for r in dataframe_to_rows(df_details_export, index=False, header=True):
+      ws_details.append(r)
+
+    ws_raw = wb.create_sheet(title="Original Raw Data")
+    df_raw_export = read_excel_from_bytes(act_bytes)
+    if "Date" in df_raw_export.columns:
+      df_raw_export["Date"] = df_raw_export["Date"].astype(str)
+    for r in dataframe_to_rows(df_raw_export, index=False, header=True):
+      ws_raw.append(r)
+
+    output = io.BytesIO()
+    wb.save(output)
+    excel_data = output.getvalue()
+
+    st.download_button(
+        label="📥 Download Complete Report (.xlsx)",
+        data=excel_data,
+        file_name="Meeting_Meal_Full_Charts_Report.xlsx",
+        mime=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+    )
+  else:
+    st.info(
+        "👆 Vui lòng upload file raw data, tùy chỉnh các bộ lọc và bấm nút **✅"
+        " OK - Apply Report** để hiển thị toàn bộ báo cáo."
+    )
+
+except Exception as e:
+  st.warning(
+      "⚠️ Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
+      f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
+  )
