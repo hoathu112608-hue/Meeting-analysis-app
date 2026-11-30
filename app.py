@@ -6,9 +6,9 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="Meeting Analysis App (LT)", layout="wide")
-st.title("📊 Meeting Analysis App (LT)")
-st.caption("Báo cáo tần suất Meeting & Meal theo 9 giai đoạn dự án (khối Plan) và Non-Relevant — Tổng quan LT, theo Region & theo Sales")
+st.set_page_config(page_title="Meeting Analysis App (LT Only)", layout="wide")
+st.title("📊 Meeting Analysis App — LT Only")
+st.caption("Chỉ phân tích dữ liệu LT: Tần suất Meeting & Meal theo 9 giai đoạn dự án (khối Plan) và Non-Relevant — Tổng quan LT, theo Region & theo Sales")
 
 STAGES_9 = [
     "Chance",
@@ -114,10 +114,24 @@ def norm_text(val) -> str:
     return " ".join(str(val).strip().upper().split())
 
 
-@st.cache_data(show_spinner="Đang khớp dữ liệu 9 giai đoạn dự án...")
-def process_datasets(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
+@st.cache_data(show_spinner="Đang lọc và khớp dữ liệu LT...")
+def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
     df_act_raw = read_excel_positional_cached(act_bytes, sheet_index=1)
     df_didw_raw = read_excel_positional_cached(didw_bytes, sheet_index=1)
+
+    # Chỉ giữ Sector == LT ở cả 2 file
+    if "Sector" in df_act_raw.columns:
+        df_act_raw = df_act_raw[df_act_raw["Sector"].astype(str).str.strip().str.upper() == "LT"].copy()
+    if "Sector" in df_didw_raw.columns:
+        df_didw_raw = df_didw_raw[df_didw_raw["Sector"].astype(str).str.strip().str.upper() == "LT"].copy()
+
+    # Chỉ giữ các Region thuộc LT có trong DIDW LT (nếu DIDW có cột Region)
+    if "Region" in df_didw_raw.columns and "Region" in df_act_raw.columns:
+        lt_regions = {
+            norm_text(r) for r in df_didw_raw["Region"].dropna().unique() if str(r).strip() != ""
+        }
+        if lt_regions:
+            df_act_raw = df_act_raw[df_act_raw["Region"].apply(norm_text).isin(lt_regions)].copy()
 
     plan_cols = []
     for st_name in STAGES_9:
@@ -152,9 +166,9 @@ def process_datasets(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
         didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
         df_act = df_act.merge(didw_meta, on="Project Name", how="left")
     if "Group" not in df_act.columns:
-        df_act["Group"] = "All"
+        df_act["Group"] = "LT GT"
 
-    df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
+    df_act["Group"] = df_act["Group"].fillna("LT GT").astype(str)
     df_act["Sales Member"] = (
         df_act["Sales Member"] if "Sales Member" in df_act.columns else pd.Series("Unassigned", index=df_act.index)
     ).fillna("Unassigned").astype(str)
@@ -268,14 +282,14 @@ didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
 if act_file and didw_file:
     try:
-        df_act = process_datasets(act_file.getvalue(), didw_file.getvalue())
+        df_act = process_datasets_lt_only(act_file.getvalue(), didw_file.getvalue())
     except Exception as exc:
         st.error(f"Lỗi xử lý dữ liệu: {exc}")
         st.stop()
 
     # --- SIDEBAR: CASCADING FILTERS + OK BUTTON ---
     st.sidebar.markdown("---")
-    st.sidebar.header("🔍 Filters")
+    st.sidebar.header("🔍 Filters (LT)")
 
     all_sales = [v for v in df_act["Sales Member"].unique() if str(v).strip() != ""]
     sel_sales = sidebar_cascading_select("Sales Member", all_sales, key="sb_sales")
@@ -336,70 +350,66 @@ if act_file and didw_file:
         )
     ]
 
-    # --- KHỐI THÔNG TIN TỔNG QUAN (KPI SUMMARY) ---
+    # --- KHỐI THÔNG TIN TỔNG QUAN LT ---
     st.markdown("---")
-    st.subheader("📌 Tổng quan số liệu (Summary)")
-    valid_projects_f = [
-        p for p in df_f["Project Name"].dropna().unique() if str(p).strip() != ""
-    ]
+    st.subheader("📌 Tổng quan số liệu LT")
+    valid_projects_f = [p for p in df_f["Project Name"].dropna().unique() if str(p).strip() != ""]
     valid_sales_f = [
         s for s in df_f["Sales Member"].dropna().unique() if str(s).strip() not in ("", "Unassigned")
     ]
     total_meetings_f = int((df_f["Activity_Category"] == "Meeting").sum())
     total_meals_f = int((df_f["Activity_Category"] == "Meal").sum())
-    total_activities_f = total_meetings_f + total_meals_f
     matched_9_f = int((df_f["Project Stage"] != "Non-Relevant").sum())
     non_rel_f = int((df_f["Project Stage"] == "Non-Relevant").sum())
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Total Projects", f"{len(valid_projects_f):,}")
-    k2.metric("Participating Sales", f"{len(valid_sales_f):,}")
-    k3.metric("Total Meetings", f"{total_meetings_f:,}")
-    k4.metric("Total Meals", f"{total_meals_f:,}")
+    k1.metric("Total Projects (LT)", f"{len(valid_projects_f):,}")
+    k2.metric("Participating Sales (LT)", f"{len(valid_sales_f):,}")
+    k3.metric("Total Meetings (LT)", f"{total_meetings_f:,}")
+    k4.metric("Total Meals (LT)", f"{total_meals_f:,}")
     k5.metric("Matched (9 Stages)", f"{matched_9_f:,}")
     k6.metric("Non-Relevant", f"{non_rel_f:,}")
-    st.caption(f"Tổng hoạt động (Meeting + Meal): **{total_activities_f:,}** | Số Region: **{df_f['Region'].nunique():,}**")
 
     # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
     st.markdown("---")
-    st.header("🌐 1. Tổng quan cả LT (Global Overview)")
+    st.header("🌐 1. Tổng quan cả LT")
     overview_df = make_stage_chart_df(df_f)
     st.plotly_chart(
         plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=400),
         use_container_width=True,
     )
 
-    # --- SECTION 2: BREAKDOWN BY REGION ---
+    # --- SECTION 2: BREAKDOWN BY REGION (LT) ---
     st.markdown("---")
-    st.header("🌍 2. Tần suất theo từng Region")
+    st.header("🌍 2. Tần suất theo từng Region (LT)")
     regions_to_show = sorted([r for r in df_f["Region"].unique() if str(r).strip() != ""])
     if not regions_to_show:
-        st.info("Không có dữ liệu Region theo bộ lọc hiện tại.")
+        st.info("Không có dữ liệu Region của LT theo bộ lọc hiện tại.")
     else:
         for reg in regions_to_show:
             df_reg = df_f[df_f["Region"] == reg]
             st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=340),
+                plot_stage_bar(make_stage_chart_df(df_reg), f"Region (LT): {reg}", height=340),
                 use_container_width=True,
             )
 
-    # --- SECTION 3: BREAKDOWN BY SALES MEMBER ---
+    # --- SECTION 3: BREAKDOWN BY SALES MEMBER (LT) ---
     st.markdown("---")
-    st.header("👤 3. Tần suất theo từng Sales Member")
+    st.header("👤 3. Tần suất theo từng Sales Member (LT)")
     sales_to_show = sorted([s for s in df_f["Sales Member"].unique() if str(s).strip() != ""])
     if not sales_to_show:
-        st.info("Không có dữ liệu Sales Member theo bộ lọc hiện tại.")
+        st.info("Không có dữ liệu Sales Member của LT theo bộ lọc hiện tại.")
     else:
         for sls in sales_to_show:
             df_sls = df_f[df_f["Sales Member"] == sls]
             st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=340),
+                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member (LT): {sls}", height=340),
                 use_container_width=True,
             )
 
     # --- BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
     st.markdown("---")
-    st.subheader("📋 Bảng tổng hợp Meeting theo Sales Member & Download Excel")
+    st.subheader("📋 Bảng tổng hợp Meeting theo Sales Member (LT) & Download Excel")
     pivot_sales = pd.pivot_table(
         df_f[df_f["Activity_Category"] == "Meeting"],
         values="Type",
@@ -414,16 +424,16 @@ if act_file and didw_file:
     out_buf = io.BytesIO()
     with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
         overview_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
-            writer, sheet_name="Summary_Stages"
+            writer, sheet_name="Summary_Stages_LT"
         )
-        pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales")
+        pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales_LT")
         export_cols = [c for c in df_f.columns if not c.startswith("_")]
-        df_f[export_cols].to_excel(writer, sheet_name="Detail_Data", index=False)
+        df_f[export_cols].to_excel(writer, sheet_name="Detail_Data_LT", index=False)
 
     st.download_button(
-        label="📥 Download Báo Cáo Excel (.xlsx)",
+        label="📥 Download Báo Cáo Excel LT (.xlsx)",
         data=out_buf.getvalue(),
-        file_name="Meeting_Stage_Report_LT.xlsx",
+        file_name="Meeting_Stage_Report_LT_Only.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
