@@ -6,9 +6,9 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="Meeting Analysis App (LT)", layout="wide")
+st.set_page_config(page_title="Meeting Analysis App", layout="wide")
 st.title("📊 Meeting Analysis App")
-st.caption("Báo cáo tần suất Meeting & Meal của từng Sales theo 9 giai đoạn dự án (khối Plan màu vàng) và Non-Relevant")
+st.caption("Tần suất Meeting & Meal theo từng Sales qua 9 giai đoạn dự án (khối Plan) và Non-Relevant")
 
 STAGES_9 = [
     "Chance",
@@ -25,7 +25,6 @@ ALL_STAGES = STAGES_9 + ["Non-Relevant"]
 
 
 def read_excel_positional(uploaded_file, sheet_index: int = 1) -> pd.DataFrame:
-    """Đọc .xlsx theo vị trí cột để tránh lỗi trùng tên cột (Plan vs DO) và lỗi kiểu dữ liệu."""
     raw_bytes = uploaded_file.getvalue()
     ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as z:
@@ -103,7 +102,6 @@ def read_excel_positional(uploaded_file, sheet_index: int = 1) -> pd.DataFrame:
 
 def parse_date_series(series: pd.Series) -> pd.Series:
     num = pd.to_numeric(series, errors="coerce")
-    # Loại trừ số lớn bất thường không phải serial ngày Excel (1900-2150 ~ 1..90000)
     valid_serial = num.where((num >= 1) & (num <= 100000))
     dt_serial = pd.to_datetime(valid_serial, unit="D", origin="1899-12-30", errors="coerce")
     dt_text = pd.to_datetime(series.astype(str).str.strip(), errors="coerce")
@@ -117,7 +115,6 @@ def norm_text(val) -> str:
 
 
 def get_plan_stage_columns(df_didw: pd.DataFrame) -> list[str]:
-    """Lấy đúng 9 cột stage thuộc khối Plan (màu vàng), tránh khối DO phía sau."""
     cols = []
     for st in STAGES_9:
         if st in df_didw.columns:
@@ -128,7 +125,6 @@ def get_plan_stage_columns(df_didw: pd.DataFrame) -> list[str]:
 
 
 def build_project_intervals(df_didw: pd.DataFrame, plan_cols: list[str]):
-    """Xây dựng khoảng ngày [Start Date, End Date] của từng stage theo dự án."""
     didw = df_didw.copy()
     didw["_cust_key"] = didw["Customer Name"].apply(norm_text) if "Customer Name" in didw.columns else ""
     didw["_pjt_key"] = didw["Project Name"].apply(norm_text) if "Project Name" in didw.columns else ""
@@ -149,14 +145,10 @@ def build_project_intervals(df_didw: pd.DataFrame, plan_cols: list[str]):
         if not pts:
             continue
 
-        # Sắp xếp theo ngày tăng dần để tạo khoảng [start, end]
         pts_sorted = sorted(pts, key=lambda x: x[1])
         intervals = []
         for idx, (st_name, start_d) in enumerate(pts_sorted):
-            if idx + 1 < len(pts_sorted):
-                end_d = pts_sorted[idx + 1][1]
-            else:
-                end_d = start_d
+            end_d = pts_sorted[idx + 1][1] if idx + 1 < len(pts_sorted) else start_d
             intervals.append((st_name, start_d, end_d))
 
         entry = (c_key, p_key, intervals)
@@ -168,17 +160,16 @@ def build_project_intervals(df_didw: pd.DataFrame, plan_cols: list[str]):
     return by_pjt, by_cust
 
 
-def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> tuple[str, str]:
+def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> str:
     act_d = row["_act_date"]
     if pd.isna(act_d):
-        return "Non-Relevant", row.get("Project Name") or "Non-Relevant"
+        return "Non-Relevant"
 
     c_key = row["_cust_key"]
     p_key = row["_pjt_key"]
     candidates = []
 
     if p_key and p_key in by_pjt:
-        # Nếu có cả Customer thì ưu tiên khớp cả Project + Customer trước
         exact_both = [e for e in by_pjt[p_key] if not c_key or e[0] == c_key]
         candidates = exact_both if exact_both else by_pjt[p_key]
     elif c_key and c_key in by_cust:
@@ -187,13 +178,13 @@ def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> tuple[str, str]:
     for _, _, intervals in candidates:
         for st_name, start_d, end_d in intervals:
             if start_d <= act_d <= end_d:
-                return st_name, row.get("Project Name") or "Unassigned"
+                return st_name
 
-    return "Non-Relevant", row.get("Project Name") or "Non-Relevant"
+    return "Non-Relevant"
 
 
-# --- SIDEBAR: INPUT RAW DATA ---
-st.sidebar.header("📂 Upload Raw Data")
+# --- SIDEBAR: UPLOAD RAW DATA ---
+st.sidebar.header("📂 Input Raw Data")
 act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xlsx"])
 didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
@@ -203,11 +194,16 @@ if act_file and didw_file:
 
     plan_cols = get_plan_stage_columns(df_didw_raw)
     if len(plan_cols) < 9:
-        st.error(f"Không tìm thấy đủ 9 cột stage ở khối Plan trong file DIDW. Tìm thấy: {plan_cols}")
+        st.error(f"Không tìm thấy đủ 9 cột stage khối Plan trong DIDW. Tìm thấy: {plan_cols}")
         st.stop()
 
-    # Lọc loại hình hoạt động: Meeting + Meeting(On-line) -> Meeting; Meal -> Meal
-    type_clean = df_act_raw["Type"].astype(str).str.lower().str.replace(" ", "", regex=False).str.replace("-", "", regex=False)
+    type_clean = (
+        df_act_raw["Type"]
+        .astype(str)
+        .str.lower()
+        .str.replace(" ", "", regex=False)
+        .str.replace("-", "", regex=False)
+    )
     df_act = df_act_raw[type_clean.isin(["meeting", "meeting(online)", "meal"])].copy()
     df_act["Activity_Category"] = np.where(
         type_clean.loc[df_act.index] == "meal", "Meal", "Meeting"
@@ -217,7 +213,6 @@ if act_file and didw_file:
     df_act["_cust_key"] = df_act["Customer."].apply(norm_text) if "Customer." in df_act.columns else ""
     df_act["_pjt_key"] = df_act["Project Name"].apply(norm_text) if "Project Name" in df_act.columns else ""
 
-    # Bổ sung Group / Region từ DIDW nếu file Activity chưa có Group
     if "Group" not in df_act.columns and "Group" in df_didw_raw.columns:
         didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
         df_act = df_act.merge(didw_meta, on="Project Name", how="left")
@@ -225,15 +220,10 @@ if act_file and didw_file:
         df_act["Group"] = "All"
     df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
 
-    # Map Stage theo khoảng ngày của khối Plan (cột màu vàng)
     by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
-    matched = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
-    df_act["Project Stage"] = [m[0] for m in matched]
+    df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
     df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
-
-    # Tạo cột Quarter / Period (VD: 2025-Q1, Q1...)
-    df_act["Year_Quarter"] = df_act["_act_date"].dt.to_period("Q").astype(str)
-    df_act["Quarter"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
+    df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
 
     # --- SIDEBAR: FILTERS ---
     st.sidebar.header("🔍 Filters")
@@ -252,31 +242,15 @@ if act_file and didw_file:
     if "Region" in df_f.columns:
         df_f = select_filter("Region", "Region", df_f)
     df_f = select_filter("Project Name", "Display Project Name", df_f)
-    df_f = select_filter("Period (Quarter)", "Quarter", df_f)
+    df_f = select_filter("Period", "Period", df_f)
 
-    valid_dates = df_f["_act_date"].dropna()
-    if not valid_dates.empty:
-        min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
-        date_range = st.sidebar.date_input("Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
-        if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-            d_from, d_to = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
-            df_f = df_f[(df_f["_act_date"] >= d_from) & (df_f["_act_date"] <= d_to)]
-
-    # --- KPI SUMMARY ---
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Meetings", int((df_f["Activity_Category"] == "Meeting").sum()))
-    c2.metric("Total Meals", int((df_f["Activity_Category"] == "Meal").sum()))
-    c3.metric("Matched 9 Stages", int((df_f["Project Stage"] != "Non-Relevant").sum()))
-    c4.metric("Non-Relevant", int((df_f["Project Stage"] == "Non-Relevant").sum()))
-
-    # --- CHART: 9 STAGES + NON-RELEVANT ---
-    st.subheader("📈 Meeting & Meal Frequency by Project Stage")
-    grp = (
-        df_f.groupby(["Project Stage", "Activity_Category"])
-        .size()
-        .reset_index(name="Count")
+    # --- CHART ---
+    st.subheader("📈 Tần suất Meeting & Meal theo Stage")
+    grp = df_f.groupby(["Project Stage", "Activity_Category"]).size().reset_index(name="Count")
+    full_idx = pd.MultiIndex.from_product(
+        [ALL_STAGES, ["Meeting", "Meal"]],
+        names=["Project Stage", "Activity_Category"],
     )
-    full_idx = pd.MultiIndex.from_product([ALL_STAGES, ["Meeting", "Meal"]], names=["Project Stage", "Activity_Category"])
     chart_df = grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
 
     fig = px.bar(
@@ -290,11 +264,11 @@ if act_file and didw_file:
         color_discrete_map={"Meeting": "#4C78A8", "Meal": "#E45756"},
     )
     fig.update_traces(textposition="outside")
-    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Count", height=480)
+    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Số lần", height=480)
     st.plotly_chart(fig, use_container_width=True)
 
-    # --- BẢNG TỔNG HỢP THEO SALES & STAGE ---
-    st.subheader("📋 Tần suất theo Sales Member & Project Stage")
+    # --- BẢNG THEO SALES & DOWNLOAD EXCEL ---
+    st.subheader("📋 Tổng hợp Meeting theo Sales Member")
     pivot_sales = pd.pivot_table(
         df_f[df_f["Activity_Category"] == "Meeting"],
         values="Type",
@@ -306,7 +280,6 @@ if act_file and didw_file:
     pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
     st.dataframe(pivot_sales, use_container_width=True)
 
-    # --- EXPORT EXCEL ---
     out_buf = io.BytesIO()
     with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
         chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
@@ -323,4 +296,4 @@ if act_file and didw_file:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
-    st.info("👈 Vui lòng upload đủ 2 file **Activity Detail (.xlsx)** và **DIDW (.xlsx)** ở thanh bên trái.")
+    st.info("👈 Upload đủ 2 file **Activity Detail (.xlsx)** và **DIDW (.xlsx)** ở thanh bên trái.")
