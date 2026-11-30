@@ -47,7 +47,9 @@ STAGE_COLS_DIDW = [
 
 
 def _norm(val) -> str:
-  if val is None or isinstance(val, (list, tuple, dict, pd.Series, pd.DataFrame)):
+  if val is None or isinstance(
+      val, (list, tuple, dict, pd.Series, pd.DataFrame)
+  ):
     return ""
   try:
     if pd.isna(val):
@@ -83,14 +85,48 @@ def _parse_dates_series(series) -> pd.Series:
   if not isinstance(series, pd.Series):
     series = pd.Series(series)
 
+  # Thử parse trực tiếp trước
+  parsed = pd.to_datetime(series, errors="coerce")
+
+  # Với các ô chưa parse được, thử các định dạng chuỗi phổ biến hoặc dayfirst
+  missing_mask = parsed.isna() & series.notna()
+  if missing_mask.any():
+    str_vals = series[missing_mask].astype(str).str.strip()
+    str_vals = str_vals.replace({"": None, "nan": None, "NaT": None, "-": None})
+    for fmt in (
+        "%Y.%m.%d",
+        "%Y/%m/%d",
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%Y%m%d",
+    ):
+      still_na = parsed[missing_mask].isna()
+      if not still_na.any():
+        break
+      try_fmt = pd.to_datetime(
+          str_vals[still_na], format=fmt, errors="coerce"
+      )
+      parsed.loc[try_fmt.dropna().index] = try_fmt.dropna()
+
+    still_na = parsed[missing_mask].isna()
+    if still_na.any():
+      try_dayfirst = pd.to_datetime(
+          str_vals[still_na], dayfirst=True, errors="coerce"
+      )
+      parsed.loc[try_dayfirst.dropna().index] = try_dayfirst.dropna()
+
+  # Thử số serial ngày của Excel (mốc 1899-12-30)
   s_num = pd.to_numeric(series, errors="coerce")
-  dt_from_num = pd.to_datetime(
-      s_num, unit="D", origin="1899-12-30", errors="coerce"
-  )
-  valid_serial = s_num.notna() & (s_num >= 25000) & (s_num <= 60000)
-  dt_direct = pd.to_datetime(series, errors="coerce")
-  result = dt_direct.where(~valid_serial, dt_from_num)
-  return pd.to_datetime(result, errors="coerce").dt.normalize()
+  valid_serial = s_num.notna() & (s_num >= 10000) & (s_num <= 80000)
+  if valid_serial.any():
+    dt_from_num = pd.to_datetime(
+        s_num[valid_serial], unit="D", origin="1899-12-30", errors="coerce"
+    )
+    parsed.loc[valid_serial] = dt_from_num
+
+  return pd.to_datetime(parsed, errors="coerce").dt.normalize()
 
 
 def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
@@ -357,8 +393,11 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   )
 
   resolved_stage_cols = _resolve_stage_cols(df_didw)
-  for col in resolved_stage_cols:
+  sample_stage_raw = {}
+  for s_name, col in zip(STAGES, resolved_stage_cols):
     if col and col in df_didw.columns:
+      raw_non_null = df_didw[col].dropna()
+      sample_stage_raw[s_name] = raw_non_null.head(3).tolist()
       df_didw[col] = _parse_dates_series(df_didw[col])
 
   didw_sales_pjt_dict = {}
@@ -436,6 +475,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
       "resolved_stage_cols": {
           s: c for s, c in zip(STAGES, resolved_stage_cols) if c
       },
+      "sample_stage_raw": sample_stage_raw,
       "didw_cols": list(df_didw.columns),
       "act_cols": list(df_act_clean.columns),
   }
@@ -545,7 +585,7 @@ try:
           "Số dòng Activity khớp được khóa với DIDW:",
           diag_info["matched_key_count"],
       )
-      st.write("Cột stage nhận diện được:", diag_info["resolved_stage_cols"])
+      st.write("Mẫu giá trị thô cột stage:", diag_info["sample_stage_raw"])
       st.write("Tên cột DIDW:", diag_info["didw_cols"])
 
     # --- MAIN DASHBOARD ---
@@ -713,7 +753,11 @@ try:
     chart_global.dataLabels.showSerName = False
 
     data_ref_g = Reference(
-        ws_global, min_col=2, min_row=1, max_row=len(df_global_plot) + 1, max_col=3
+        ws_global,
+        min_col=2,
+        min_row=1,
+        max_row=len(df_global_plot) + 1,
+        max_col=3,
     )
     cats_ref_g = Reference(
         ws_global, min_col=1, min_row=2, max_row=len(df_global_plot) + 1
