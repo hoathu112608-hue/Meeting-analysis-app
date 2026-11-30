@@ -160,13 +160,6 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFram
     pjt_keys = pjt_s.apply(norm_text).tolist()
     act_dates = df_act["_act_date"].tolist()
 
-    if "Group" not in df_act.columns and "Group" in df_didw_raw.columns:
-        didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
-        df_act = df_act.merge(didw_meta, on="Project Name", how="left")
-    if "Group" not in df_act.columns:
-        df_act["Group"] = "LT GT"
-
-    df_act["Group"] = df_act["Group"].fillna("LT GT").astype(str)
     df_act["Sales Member"] = (
         df_act["Sales Member"] if "Sales Member" in df_act.columns else pd.Series("Unassigned", index=df_act.index)
     ).fillna("Unassigned").astype(str)
@@ -284,7 +277,7 @@ if act_file and didw_file:
         st.error(f"Lỗi xử lý dữ liệu: {exc}")
         st.stop()
 
-    # --- SIDEBAR: CASCADING FILTERS + OK BUTTON ---
+    # --- SIDEBAR: CASCADING FILTERS (NO GROUP) + OK BUTTON ---
     st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filters (LT)")
 
@@ -292,14 +285,10 @@ if act_file and didw_file:
     sel_sales = sidebar_cascading_select("Sales Member", all_sales, key="sb_sales")
 
     scope_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
-    all_groups = [v for v in scope_sales["Group"].unique() if str(v).strip() != ""]
-    sel_group = sidebar_cascading_select("Group", all_groups, key="sb_group")
-
-    scope_group = scope_sales if sel_group == "All" else scope_sales[scope_sales["Group"] == sel_group]
-    valid_regions = [v for v in scope_group["Region"].unique() if str(v).strip() != ""]
+    valid_regions = [v for v in scope_sales["Region"].unique() if str(v).strip() != ""]
     sel_region = sidebar_cascading_select("Region", valid_regions, key="sb_region")
 
-    scope_region = scope_group if sel_region == "All" else scope_group[scope_group["Region"] == sel_region]
+    scope_region = scope_sales if sel_region == "All" else scope_sales[scope_sales["Region"] == sel_region]
     valid_projects = [v for v in scope_region["Display Project Name"].unique() if str(v).strip() != ""]
     sel_pjt = sidebar_cascading_select("Project Name", valid_projects, key="sb_pjt")
 
@@ -313,7 +302,6 @@ if act_file and didw_file:
 
     current_selection = {
         "sales": sel_sales,
-        "group": sel_group,
         "region": sel_region,
         "project": sel_pjt,
         "start": sel_start,
@@ -328,8 +316,6 @@ if act_file and didw_file:
     df_f = df_act.copy()
     if applied["sales"] != "All":
         df_f = df_f[df_f["Sales Member"] == applied["sales"]]
-    if applied["group"] != "All":
-        df_f = df_f[df_f["Group"] == applied["group"]]
     if applied["region"] != "All":
         df_f = df_f[df_f["Region"] == applied["region"]]
     if applied["project"] != "All":
