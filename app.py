@@ -5,16 +5,10 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 from openpyxl.chart import BarChart, Reference
+from openpyxl.chart.label import DataLabelList
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 import streamlit as st
-
-try:
-    import matplotlib.pyplot as plt
-    from openpyxl.drawing.image import Image as XLImage
-    HAS_MATPLOTLIB = True
-except ModuleNotFoundError:
-    plt = None
-    XLImage = None
-    HAS_MATPLOTLIB = False
 
 st.set_page_config(page_title="Meeting Analysis App (LT Only)", layout="wide")
 st.title("📊 Meeting Analysis App — LT Only")
@@ -130,7 +124,7 @@ def norm_text(val) -> str:
 
 
 @st.cache_data(show_spinner="Filtering LT data and matching 9 project stages...")
-def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
+def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
     df_act_raw = read_excel_positional_cached(act_bytes, sheet_index=1)
     df_didw_raw = read_excel_positional_cached(didw_bytes, sheet_index=1)
 
@@ -264,7 +258,10 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFram
         matched_stages.append(found)
 
     df_act["Project Stage"] = matched_stages
-    return df_act
+    df_act["Clean Date"] = df_act["_act_date"].dt.strftime("%Y-%m-%d").fillna("")
+
+    orig_cols = [c for c in df_act_raw.columns if not str(c).startswith("_")]
+    return df_act, df_act_raw[orig_cols].copy()
 
 
 def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
@@ -284,6 +281,21 @@ def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def stage_pivot_df(chart_df: pd.DataFrame, stage_col_name: str = "Assigned_Stage") -> pd.DataFrame:
+    piv = (
+        chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count")
+        .reindex(ALL_STAGES)
+        .fillna(0)
+        .astype(int)
+    )
+    for c_name in ["Meeting", "Meal"]:
+        if c_name not in piv.columns:
+            piv[c_name] = 0
+    piv = piv[["Meeting", "Meal"]].reset_index()
+    piv.rename(columns={"Project Stage": stage_col_name}, inplace=True)
+    return piv
+
+
 def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
     fig = px.bar(
         chart_df,
@@ -296,7 +308,7 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
             "Project Stage": ALL_STAGES,
             "Activity_Category": ["Meeting", "Meal"],
         },
-        color_discrete_map={"Meeting": "#2B6CB0", "Meal": "#D9534F"},
+        color_discrete_map={"Meeting": "#4F81BD", "Meal": "#C0504D"},
         title=title,
     )
     fig.update_traces(
@@ -318,7 +330,7 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
             linecolor="#CBD5E1",
         ),
         yaxis=dict(
-            title="Frequency (Count)",
+            title="Count",
             range=[0, y_upper],
             gridcolor="#E2E8F0",
             zeroline=True,
@@ -340,128 +352,6 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
     return fig
 
 
-def render_styled_matplotlib_chart_png(
-    chart_df: pd.DataFrame,
-    title: str,
-    width_px: int,
-    height_px: int,
-    scale_factor: float,
-) -> bytes:
-    dpi = 150
-    fig_w = max(4.0, (width_px * scale_factor) / dpi)
-    fig_h = max(2.5, (height_px * scale_factor) / dpi)
-
-    piv = (
-        chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count")
-        .reindex(ALL_STAGES)
-        .fillna(0)
-    )
-    for c_name in ["Meeting", "Meal"]:
-        if c_name not in piv.columns:
-            piv[c_name] = 0
-    piv = piv[["Meeting", "Meal"]]
-
-    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
-    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
-    fig.patch.set_facecolor("#FFFFFF")
-    ax.set_facecolor("#FFFFFF")
-
-    x = np.arange(len(ALL_STAGES))
-    bar_w = 0.36
-    m_vals = piv["Meeting"].astype(int).to_numpy()
-    meal_vals = piv["Meal"].astype(int).to_numpy()
-
-    rects1 = ax.bar(
-        x - bar_w / 2,
-        m_vals,
-        width=bar_w,
-        label="Meeting",
-        color="#2B6CB0",
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
-    )
-    rects2 = ax.bar(
-        x + bar_w / 2,
-        meal_vals,
-        width=bar_w,
-        label="Meal",
-        color="#D9534F",
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
-    )
-
-    label_fs = max(7.0, 8.5 * scale_factor)
-    tick_fs = max(7.5, 9.0 * scale_factor)
-    title_fs = max(10.0, 12.0 * scale_factor)
-
-    for rect in rects1:
-        h = int(rect.get_height())
-        ax.annotate(
-            f"{h}",
-            xy=(rect.get_x() + rect.get_width() / 2, h),
-            xytext=(0, 3),
-            textcoords="offset points",
-            ha="center",
-            va="bottom",
-            fontsize=label_fs,
-            color="#1A202C",
-            fontweight="bold",
-        )
-    for rect in rects2:
-        h = int(rect.get_height())
-        ax.annotate(
-            f"{h}",
-            xy=(rect.get_x() + rect.get_width() / 2, h),
-            xytext=(0, 3),
-            textcoords="offset points",
-            ha="center",
-            va="bottom",
-            fontsize=label_fs,
-            color="#1A202C",
-            fontweight="bold",
-        )
-
-    max_y = max(
-        int(m_vals.max()) if len(m_vals) else 0,
-        int(meal_vals.max()) if len(meal_vals) else 0,
-    )
-    ax.set_ylim(0, max(10, max_y * 1.18))
-    ax.set_xticks(x)
-    ax.set_xticklabels(
-        ALL_STAGES, rotation=20, ha="right", fontsize=tick_fs, color="#1A202C"
-    )
-    ax.tick_params(axis="y", labelsize=tick_fs, colors="#1A202C")
-    ax.set_xlabel("Project Stage", fontsize=tick_fs + 0.5, color="#1A202C")
-    ax.set_ylabel("Frequency (Count)", fontsize=tick_fs + 0.5, color="#1A202C")
-    ax.set_title(
-        title, loc="left", fontsize=title_fs, fontweight="bold", color="#0F172A", pad=18
-    )
-
-    ax.yaxis.grid(True, linestyle="-", alpha=0.6, color="#E2E8F0")
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color("#CBD5E1")
-    ax.spines["bottom"].set_color("#CBD5E1")
-
-    ax.legend(
-        title="Activity Type",
-        frameon=False,
-        loc="upper right",
-        bbox_to_anchor=(1.0, 1.13),
-        ncol=2,
-        fontsize=tick_fs,
-        title_fontsize=tick_fs,
-    )
-
-    plt.tight_layout()
-    img_buf = io.BytesIO()
-    fig.savefig(img_buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="#FFFFFF")
-    plt.close(fig)
-    img_buf.seek(0)
-    return img_buf.getvalue()
-
-
 def sidebar_cascading_select(label: str, options_without_all: list[str], key: str) -> str:
     opts = ["All"] + sorted(options_without_all)
     current = st.session_state.get(key, "All")
@@ -469,106 +359,210 @@ def sidebar_cascading_select(label: str, options_without_all: list[str], key: st
     return st.sidebar.selectbox(label, opts, index=idx, key=key)
 
 
-def build_excel_with_styled_charts(
+def style_summary_table(ws, start_row: int, df_tbl: pd.DataFrame):
+    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="000000")
+    body_font = Font(name="Calibri", size=11, color="000000")
+
+    for c_idx, col_name in enumerate(df_tbl.columns, start=1):
+        cell = ws.cell(row=start_row, column=c_idx, value=col_name)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="left" if c_idx == 1 else "right", vertical="center")
+
+    for r_offset, row in enumerate(df_tbl.itertuples(index=False), start=1):
+        r_idx = start_row + r_offset
+        for c_idx, val in enumerate(row, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = body_font
+            if c_idx == 1:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0"
+
+
+def add_clean_barchart_to_sheet(
+    ws,
+    title: str,
+    cat_col: int,
+    cat_start_row: int,
+    cat_end_row: int,
+    val_start_col: int,
+    val_end_col: int,
+    val_start_row: int,
+    val_end_row: int,
+    anchor_cell: str,
+    width_cm: float = 34.0,
+    height_cm: float = 15.5,
+):
+    chart = BarChart()
+    chart.type = "col"
+    chart.style = 2
+    chart.grouping = "clustered"
+    chart.overlap = -15
+    chart.gapWidth = 90
+    chart.title = title
+    chart.y_axis.title = "Count"
+    chart.x_axis.title = "Project Stage"
+    chart.width = width_cm
+    chart.height = height_cm
+
+    # Đảm bảo trục hoành hiển thị rõ từng giai đoạn, không bị ẩn tick
+    chart.x_axis.delete = False
+    chart.y_axis.delete = False
+    chart.x_axis.majorGridlines = None
+    chart.x_axis.tickLblPos = "low"
+
+    # Legend đặt phía trên/gọn không che cột
+    chart.legend.position = "r"
+
+    # Nhãn số liệu trên đầu từng cột
+    chart.dataLabels = DataLabelList()
+    chart.dataLabels.showVal = True
+    chart.dataLabels.showCatName = False
+    chart.dataLabels.showSerName = False
+    chart.dataLabels.showPercent = False
+    chart.dataLabels.showLegendKey = False
+
+    data_ref = Reference(
+        ws,
+        min_col=val_start_col,
+        min_row=val_start_row,
+        max_col=val_end_col,
+        max_row=val_end_row,
+    )
+    cats_ref = Reference(
+        ws,
+        min_col=cat_col,
+        min_row=cat_start_row,
+        max_row=cat_end_row,
+    )
+    chart.add_data(data_ref, titles_from_data=True)
+    chart.set_categories(cats_ref)
+
+    if len(chart.series) >= 1:
+        chart.series[0].graphicalProperties.solidFill = "4F81BD"
+    if len(chart.series) >= 2:
+        chart.series[1].graphicalProperties.solidFill = "C0504D"
+
+    ws.add_chart(chart, anchor_cell)
+
+
+def auto_fit_columns(ws, max_col_index: int = 8):
+    for c_idx in range(1, max_col_index + 1):
+        col_letter = get_column_letter(c_idx)
+        max_len = 0
+        for row in ws.iter_rows(min_col=c_idx, max_col=c_idx, values_only=True):
+            val = row[0]
+            if val is not None:
+                max_len = max(max_len, len(str(val)))
+        current_w = ws.column_dimensions[col_letter].width or 10
+        ws.column_dimensions[col_letter].width = max(current_w, min(42, max_len + 4))
+
+
+def build_report_excel_like_template(
     overview_df: pd.DataFrame,
     region_charts: list[tuple[str, pd.DataFrame]],
     sales_charts: list[tuple[str, pd.DataFrame]],
-    pivot_sales_df: pd.DataFrame,
-    detail_df: pd.DataFrame,
-    base_width_px: int,
-    base_height_px: int,
-    chart_scale: float,
+    filtered_details_df: pd.DataFrame,
+    original_raw_df: pd.DataFrame,
 ) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        ov_piv = (
-            overview_df.pivot(index="Project Stage", columns="Activity_Category", values="Count")
-            .reindex(ALL_STAGES)
-            .fillna(0)
-        )
-        for col_c in ["Meeting", "Meal"]:
-            if col_c not in ov_piv.columns:
-                ov_piv[col_c] = 0
-        ov_piv = ov_piv[["Meeting", "Meal"]]
-        ov_piv.to_excel(writer, sheet_name="Summary_LT")
-
-        pivot_sales_df.to_excel(writer, sheet_name="Meetings_By_Sales_LT")
-        detail_df.to_excel(writer, sheet_name="Detail_Data_LT", index=False)
+        filtered_details_df.to_excel(writer, sheet_name="Filtered Details", index=False)
+        original_raw_df.to_excel(writer, sheet_name="Original Raw Data", index=False)
 
         wb = writer.book
-        ws_charts = wb.create_sheet(title="Charts_LT")
-        ws_charts.views.sheetView[0].showGridLines = True
 
-        all_chart_blocks: list[tuple[str, pd.DataFrame]] = [
-            ("Global Overview (LT): Meeting & Meal Frequency by Project Stage", overview_df)
-        ]
+        # 1. Global Summary
+        ws_glob = wb.create_sheet(title="Global Summary")
+        ws_glob.views.sheetView[0].showGridLines = True
+        glob_tbl = stage_pivot_df(overview_df, "Assigned_Stage")
+        style_summary_table(ws_glob, start_row=1, df_tbl=glob_tbl)
+        add_clean_barchart_to_sheet(
+            ws=ws_glob,
+            title="Global Overview: Meeting & Meal by Stage",
+            cat_col=1,
+            cat_start_row=2,
+            cat_end_row=1 + len(glob_tbl),
+            val_start_col=2,
+            val_end_col=3,
+            val_start_row=1,
+            val_end_row=1 + len(glob_tbl),
+            anchor_cell="E2",
+            width_cm=36.0,
+            height_cm=16.0,
+        )
+        auto_fit_columns(ws_glob, max_col_index=3)
+
+        # 2. Region Breakdown (mỗi Region 1 bảng bên trái + 1 biểu đồ bên phải, căn cách dòng thoáng)
+        ws_reg = wb.create_sheet(title="Region Breakdown")
+        ws_reg.views.sheetView[0].showGridLines = True
+        curr_row = 1
         for reg_name, rdf in region_charts:
-            all_chart_blocks.append((f"Region (LT): {reg_name}", rdf))
+            sec_cell = ws_reg.cell(row=curr_row, column=1, value=f"Region: {reg_name}")
+            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
+            tbl_start = curr_row + 1
+            rtbl = stage_pivot_df(rdf, "Assigned_Stage")
+            style_summary_table(ws_reg, start_row=tbl_start, df_tbl=rtbl)
+            tbl_end = tbl_start + len(rtbl)
+
+            add_clean_barchart_to_sheet(
+                ws=ws_reg,
+                title=f"Region ({reg_name}): Meeting & Meal by Stage",
+                cat_col=1,
+                cat_start_row=tbl_start + 1,
+                cat_end_row=tbl_end,
+                val_start_col=2,
+                val_end_col=3,
+                val_start_row=tbl_start,
+                val_end_row=tbl_end,
+                anchor_cell=f"E{curr_row}",
+                width_cm=36.0,
+                height_cm=15.0,
+            )
+            curr_row = max(tbl_end + 4, curr_row + 32)
+        auto_fit_columns(ws_reg, max_col_index=3)
+
+        # 3. Sales Breakdown (mỗi Sales 1 bảng bên trái + 1 biểu đồ bên phải, căn cách dòng thoáng)
+        ws_sls = wb.create_sheet(title="Sales Breakdown")
+        ws_sls.views.sheetView[0].showGridLines = True
+        curr_row = 1
         for sls_name, sdf in sales_charts:
-            all_chart_blocks.append((f"Sales Member (LT): {sls_name}", sdf))
+            sec_cell = ws_sls.cell(row=curr_row, column=1, value=f"Sales Member: {sls_name}")
+            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
+            tbl_start = curr_row + 1
+            stbl = stage_pivot_df(sdf, "Assigned_Stage")
+            style_summary_table(ws_sls, start_row=tbl_start, df_tbl=stbl)
+            tbl_end = tbl_start + len(stbl)
 
-        if HAS_MATPLOTLIB and XLImage is not None:
-            current_row = 2
-            for chart_title, cdf in all_chart_blocks:
-                png_bytes = render_styled_matplotlib_chart_png(
-                    chart_df=cdf,
-                    title=chart_title,
-                    width_px=base_width_px,
-                    height_px=base_height_px,
-                    scale_factor=chart_scale,
-                )
-                xl_img = XLImage(io.BytesIO(png_bytes))
-                ws_charts.add_image(xl_img, f"B{current_row}")
-                img_h_px = xl_img.height or int(base_height_px * chart_scale)
-                approx_rows = max(18, int(round(img_h_px / 19.5)) + 3)
-                current_row += approx_rows
-        else:
-            ws_data = wb.create_sheet(title="Chart_Source_Data")
-            ws_data.append(["Scope", "Project Stage", "Meeting", "Meal"])
-            chart_w_cm = max(10.0, round(((base_width_px * chart_scale) / 96.0) * 2.54, 2))
-            chart_h_cm = max(6.0, round(((base_height_px * chart_scale) / 96.0) * 2.54, 2))
-            current_data_row = 2
-            anchor_row = 2
-            for chart_title, cdf in all_chart_blocks:
-                piv = (
-                    cdf.pivot(index="Project Stage", columns="Activity_Category", values="Count")
-                    .reindex(ALL_STAGES)
-                    .fillna(0)
-                )
-                for col_c in ["Meeting", "Meal"]:
-                    if col_c not in piv.columns:
-                        piv[col_c] = 0
-                start_r = current_data_row
-                for st_name in ALL_STAGES:
-                    ws_data.append(
-                        [
-                            chart_title,
-                            st_name,
-                            int(piv.loc[st_name, "Meeting"]),
-                            int(piv.loc[st_name, "Meal"]),
-                        ]
-                    )
-                    current_data_row += 1
-                end_r = current_data_row - 1
+            add_clean_barchart_to_sheet(
+                ws=ws_sls,
+                title=f"Sales ({sls_name}): Meeting & Meal by Stage",
+                cat_col=1,
+                cat_start_row=tbl_start + 1,
+                cat_end_row=tbl_end,
+                val_start_col=2,
+                val_end_col=3,
+                val_start_row=tbl_start,
+                val_end_row=tbl_end,
+                anchor_cell=f"E{curr_row}",
+                width_cm=36.0,
+                height_cm=15.0,
+            )
+            curr_row = max(tbl_end + 4, curr_row + 32)
+        auto_fit_columns(ws_sls, max_col_index=3)
 
-                bar = BarChart()
-                bar.type = "col"
-                bar.style = 10
-                bar.grouping = "clustered"
-                bar.overlap = -15
-                bar.title = chart_title
-                bar.y_axis.title = "Frequency (Count)"
-                bar.x_axis.title = "Project Stage"
-                bar.width = chart_w_cm
-                bar.height = chart_h_cm
-                data_ref = Reference(
-                    ws_data, min_col=3, min_row=start_r - 1, max_col=4, max_row=end_r
-                )
-                cats_ref = Reference(ws_data, min_col=2, min_row=start_r, max_row=end_r)
-                bar.add_data(data_ref, titles_from_data=True)
-                bar.set_categories(cats_ref)
-                ws_charts.add_chart(bar, f"B{anchor_row}")
-                anchor_row += max(18, int(round(chart_h_cm / 0.52)) + 4)
+        # Sắp xếp thứ tự sheet đúng theo ảnh mẫu
+        desired_order = [
+            "Global Summary",
+            "Region Breakdown",
+            "Sales Breakdown",
+            "Filtered Details",
+            "Original Raw Data",
+        ]
+        wb._sheets = [wb[s] for s in desired_order if s in wb.sheetnames]
 
     return buf.getvalue()
 
@@ -580,7 +574,7 @@ didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
 if act_file and didw_file:
     try:
-        df_act = process_datasets_lt_only(act_file.getvalue(), didw_file.getvalue())
+        df_act, df_orig_lt = process_datasets_lt_only(act_file.getvalue(), didw_file.getvalue())
     except Exception as exc:
         st.error(f"Data processing error: {exc}")
         st.stop()
@@ -716,51 +710,43 @@ if act_file and didw_file:
             )
             sales_chart_data.append((sls, sls_df))
 
-    # --- SUMMARY TABLE & EXCEL DOWNLOAD WITH ADJUSTABLE CHART SCALE ---
+    # --- RAW / DETAIL DATA TABLE & EXCEL DOWNLOAD ---
     st.markdown("---")
-    st.subheader("📋 Meetings Summary by Sales Member (LT) & Excel Download")
-    pivot_sales = (
-        pd.pivot_table(
-            df_f[df_f["Activity_Category"] == "Meeting"],
-            values="Type",
-            index="Sales Member",
-            columns="Project Stage",
-            aggfunc="count",
-            fill_value=0,
-        )
-        .reindex(columns=ALL_STAGES, fill_value=0)
-    )
-    pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
-    st.dataframe(pivot_sales, use_container_width=True)
+    st.subheader("📋 Raw / Detail Data (LT) & Excel Download")
 
-    st.markdown("#### 📐 Excel Chart Scale Settings")
-    sc1, sc2, sc3 = st.columns(3)
-    excel_chart_scale = sc1.slider(
-        "Chart Scale", min_value=0.6, max_value=2.0, value=1.0, step=0.1, key="xl_scale"
-    )
-    excel_base_w = sc2.number_input(
-        "Base Width (px)", min_value=500, max_value=2000, value=1100, step=50, key="xl_w"
-    )
-    excel_base_h = sc3.number_input(
-        "Base Height (px)", min_value=250, max_value=1000, value=420, step=20, key="xl_h"
-    )
+    preferred_cols = [
+        "Clean Date",
+        "Sales Member",
+        "Region",
+        "Customer.",
+        "Project Name",
+        "Type",
+        "Activity_Category",
+        "Project Stage",
+    ]
+    extra_cols = [
+        c
+        for c in df_f.columns
+        if not c.startswith("_") and c not in preferred_cols and c != "Display Project Name"
+    ]
+    raw_table_cols = [c for c in preferred_cols if c in df_f.columns] + extra_cols
+    raw_detail_df = df_f[raw_table_cols].copy()
 
-    export_cols = [c for c in df_f.columns if not c.startswith("_")]
-    excel_bytes = build_excel_with_styled_charts(
+    st.caption(f"Showing {len(raw_detail_df):,} underlying records counted in the charts above.")
+    st.dataframe(raw_detail_df, use_container_width=True, height=420)
+
+    excel_bytes = build_report_excel_like_template(
         overview_df=overview_df,
         region_charts=region_chart_data,
         sales_charts=sales_chart_data,
-        pivot_sales_df=pivot_sales,
-        detail_df=df_f[export_cols],
-        base_width_px=int(excel_base_w),
-        base_height_px=int(excel_base_h),
-        chart_scale=float(excel_chart_scale),
+        filtered_details_df=raw_detail_df,
+        original_raw_df=df_orig_lt,
     )
 
     st.download_button(
-        label="📥 Download Excel Report with Charts (.xlsx)",
+        label="📥 Download Excel Report (.xlsx)",
         data=excel_bytes,
-        file_name="Meeting_Stage_Report_LT_Only.xlsx",
+        file_name="Meeting_Stage_Report_LT.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
