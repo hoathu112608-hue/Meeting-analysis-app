@@ -77,60 +77,67 @@ def _read_spreadsheet_xml(raw_bytes):
 
 @st.cache_data(show_spinner=False)
 def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
-  # 1. Thử đọc Excel với các engine phổ biến (openpyxl, calamine, xlrd, pyxlsb)
-  for eng in ("openpyxl", "calamine", "xlrd", "pyxlsb"):
+  errors = []
+
+  # 1. Thử đọc bằng openpyxl (duyệt từng sheet để lấy sheet đầu tiên không rỗng)
+  try:
+    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+    for sheet_name in wb.sheetnames:
+      df = pd.read_excel(
+          io.BytesIO(raw_bytes), sheet_name=sheet_name, engine="openpyxl"
+      )
+      if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
+        return df
+  except Exception as e:
+    errors.append(f"openpyxl: {e}")
+
+  # 2. Thử các engine khác nếu có cài đặt
+  for eng in ("calamine", "xlrd", "pyxlsb"):
     try:
       df = pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
-      if isinstance(df, pd.DataFrame) and not df.empty:
+      if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
         return df
-    except Exception:
-      continue
+    except Exception as e:
+      errors.append(f"{eng}: {e}")
 
-  # 2. Thử đọc mặc định của pandas (không ép engine)
-  try:
-    df = pd.read_excel(io.BytesIO(raw_bytes))
-    if isinstance(df, pd.DataFrame) and not df.empty:
-      return df
-  except Exception:
-    pass
-
-  # 3. Thử đọc SpreadsheetML (.xml)
+  # 3. SpreadsheetML (.xml)
   try:
     df = _read_spreadsheet_xml(raw_bytes)
     if isinstance(df, pd.DataFrame) and not df.empty:
       return df
-  except Exception:
-    pass
+  except Exception as e:
+    errors.append(f"xml: {e}")
 
-  # 4. Thử đọc bảng HTML xuất từ hệ thống web/ERP
+  # 4. Bảng HTML xuất từ hệ thống web/ERP
   try:
     tables = pd.read_html(io.BytesIO(raw_bytes))
     if tables:
       return max(tables, key=lambda t: t.shape[0] * t.shape[1])
-  except Exception:
-    pass
+  except Exception as e:
+    errors.append(f"html: {e}")
 
-  # 5. Thử đọc CSV / TSV / Text phân tách (thử nhiều encoding & delimiter)
-  for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "cp1252", "latin1", "utf-16"):
+  # 5. CSV / TSV / Text phân tách
+  for enc in (
+      "utf-8-sig",
+      "utf-8",
+      "cp949",
+      "euc-kr",
+      "cp1252",
+      "latin1",
+      "utf-16",
+  ):
     for sep in ("\t", ",", ";", "|"):
-      for skip in (0, 1, 2, 3, 4, 5):
-        try:
-          df = pd.read_csv(
-              io.BytesIO(raw_bytes),
-              encoding=enc,
-              sep=sep,
-              skiprows=skip,
-              engine="python",
-          )
-          if df.shape[1] > 1 and len(df) > 0:
-            return df
-        except Exception:
-          continue
+      try:
+        df = pd.read_csv(
+            io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
+        )
+        if df.shape[1] > 1 and len(df) > 0:
+          return df
+      except Exception:
+        continue
 
-  raise ValueError(
-      f"Không thể đọc file '{file_name}'. Vui lòng kiểm tra lại định dạng file"
-      " hoặc mở file bằng Excel rồi Save As lại thành .xlsx."
-  )
+  detail_msg = " | ".join(errors[-3:]) if errors else "Không rõ nguyên nhân"
+  raise ValueError(f"Không thể đọc file '{file_name}' -> {detail_msg}")
 
 
 @st.cache_data(show_spinner=False)
