@@ -1,13 +1,20 @@
 import io
 import zipfile
 import xml.etree.ElementTree as ET
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.express as px
 from openpyxl.chart import BarChart, Reference
-from openpyxl.drawing.image import Image as XLImage
 import streamlit as st
+
+try:
+    import matplotlib.pyplot as plt
+    from openpyxl.drawing.image import Image as XLImage
+    HAS_MATPLOTLIB = True
+except ModuleNotFoundError:
+    plt = None
+    XLImage = None
+    HAS_MATPLOTLIB = False
 
 st.set_page_config(page_title="Meeting Analysis App (LT Only)", layout="wide")
 st.title("📊 Meeting Analysis App — LT Only")
@@ -414,14 +421,21 @@ def render_styled_matplotlib_chart_png(
             fontweight="bold",
         )
 
-    max_y = max(int(m_vals.max()) if len(m_vals) else 0, int(meal_vals.max()) if len(meal_vals) else 0)
+    max_y = max(
+        int(m_vals.max()) if len(m_vals) else 0,
+        int(meal_vals.max()) if len(meal_vals) else 0,
+    )
     ax.set_ylim(0, max(10, max_y * 1.18))
     ax.set_xticks(x)
-    ax.set_xticklabels(ALL_STAGES, rotation=20, ha="right", fontsize=tick_fs, color="#1A202C")
+    ax.set_xticklabels(
+        ALL_STAGES, rotation=20, ha="right", fontsize=tick_fs, color="#1A202C"
+    )
     ax.tick_params(axis="y", labelsize=tick_fs, colors="#1A202C")
     ax.set_xlabel("Project Stage", fontsize=tick_fs + 0.5, color="#1A202C")
     ax.set_ylabel("Frequency (Count)", fontsize=tick_fs + 0.5, color="#1A202C")
-    ax.set_title(title, loc="left", fontsize=title_fs, fontweight="bold", color="#0F172A", pad=18)
+    ax.set_title(
+        title, loc="left", fontsize=title_fs, fontweight="bold", color="#0F172A", pad=18
+    )
 
     ax.yaxis.grid(True, linestyle="-", alpha=0.6, color="#E2E8F0")
     ax.set_axisbelow(True)
@@ -493,20 +507,68 @@ def build_excel_with_styled_charts(
         for sls_name, sdf in sales_charts:
             all_chart_blocks.append((f"Sales Member (LT): {sls_name}", sdf))
 
-        current_row = 2
-        for chart_title, cdf in all_chart_blocks:
-            png_bytes = render_styled_matplotlib_chart_png(
-                chart_df=cdf,
-                title=chart_title,
-                width_px=base_width_px,
-                height_px=base_height_px,
-                scale_factor=chart_scale,
-            )
-            xl_img = XLImage(io.BytesIO(png_bytes))
-            ws_charts.add_image(xl_img, f"B{current_row}")
-            img_h_px = xl_img.height or int(base_height_px * chart_scale)
-            approx_rows = max(18, int(round(img_h_px / 19.5)) + 3)
-            current_row += approx_rows
+        if HAS_MATPLOTLIB and XLImage is not None:
+            current_row = 2
+            for chart_title, cdf in all_chart_blocks:
+                png_bytes = render_styled_matplotlib_chart_png(
+                    chart_df=cdf,
+                    title=chart_title,
+                    width_px=base_width_px,
+                    height_px=base_height_px,
+                    scale_factor=chart_scale,
+                )
+                xl_img = XLImage(io.BytesIO(png_bytes))
+                ws_charts.add_image(xl_img, f"B{current_row}")
+                img_h_px = xl_img.height or int(base_height_px * chart_scale)
+                approx_rows = max(18, int(round(img_h_px / 19.5)) + 3)
+                current_row += approx_rows
+        else:
+            ws_data = wb.create_sheet(title="Chart_Source_Data")
+            ws_data.append(["Scope", "Project Stage", "Meeting", "Meal"])
+            chart_w_cm = max(10.0, round(((base_width_px * chart_scale) / 96.0) * 2.54, 2))
+            chart_h_cm = max(6.0, round(((base_height_px * chart_scale) / 96.0) * 2.54, 2))
+            current_data_row = 2
+            anchor_row = 2
+            for chart_title, cdf in all_chart_blocks:
+                piv = (
+                    cdf.pivot(index="Project Stage", columns="Activity_Category", values="Count")
+                    .reindex(ALL_STAGES)
+                    .fillna(0)
+                )
+                for col_c in ["Meeting", "Meal"]:
+                    if col_c not in piv.columns:
+                        piv[col_c] = 0
+                start_r = current_data_row
+                for st_name in ALL_STAGES:
+                    ws_data.append(
+                        [
+                            chart_title,
+                            st_name,
+                            int(piv.loc[st_name, "Meeting"]),
+                            int(piv.loc[st_name, "Meal"]),
+                        ]
+                    )
+                    current_data_row += 1
+                end_r = current_data_row - 1
+
+                bar = BarChart()
+                bar.type = "col"
+                bar.style = 10
+                bar.grouping = "clustered"
+                bar.overlap = -15
+                bar.title = chart_title
+                bar.y_axis.title = "Frequency (Count)"
+                bar.x_axis.title = "Project Stage"
+                bar.width = chart_w_cm
+                bar.height = chart_h_cm
+                data_ref = Reference(
+                    ws_data, min_col=3, min_row=start_r - 1, max_col=4, max_row=end_r
+                )
+                cats_ref = Reference(ws_data, min_col=2, min_row=start_r, max_row=end_r)
+                bar.add_data(data_ref, titles_from_data=True)
+                bar.set_categories(cats_ref)
+                ws_charts.add_chart(bar, f"B{anchor_row}")
+                anchor_row += max(18, int(round(chart_h_cm / 0.52)) + 4)
 
     return buf.getvalue()
 
@@ -523,7 +585,7 @@ if act_file and didw_file:
         st.error(f"Data processing error: {exc}")
         st.stop()
 
-    # --- SIDEBAR: CASCADING FILTERS (LT ONLY, NO GROUP, NO PERIOD, NO SCALE SLIDERS) + OK BUTTON ---
+    # --- SIDEBAR: CASCADING FILTERS (LT ONLY) + OK BUTTON ---
     st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filters (LT Only)")
 
