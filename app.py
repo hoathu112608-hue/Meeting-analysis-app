@@ -75,23 +75,34 @@ def _read_spreadsheet_xml(raw_bytes):
   return pd.DataFrame(normalized, columns=header)
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
+  # 1. Thử đọc Excel với các engine phổ biến (openpyxl, calamine, xlrd, pyxlsb)
+  for eng in ("openpyxl", "calamine", "xlrd", "pyxlsb"):
+    try:
+      df = pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
+      if isinstance(df, pd.DataFrame) and not df.empty:
+        return df
+    except Exception:
+      continue
+
+  # 2. Thử đọc mặc định của pandas (không ép engine)
   try:
-    return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+    df = pd.read_excel(io.BytesIO(raw_bytes))
+    if isinstance(df, pd.DataFrame) and not df.empty:
+      return df
   except Exception:
     pass
 
+  # 3. Thử đọc SpreadsheetML (.xml)
   try:
-    return pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd")
+    df = _read_spreadsheet_xml(raw_bytes)
+    if isinstance(df, pd.DataFrame) and not df.empty:
+      return df
   except Exception:
     pass
 
-  try:
-    return _read_spreadsheet_xml(raw_bytes)
-  except Exception:
-    pass
-
+  # 4. Thử đọc bảng HTML xuất từ hệ thống web/ERP
   try:
     tables = pd.read_html(io.BytesIO(raw_bytes))
     if tables:
@@ -99,24 +110,30 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   except Exception:
     pass
 
-  for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1", "utf-16"):
+  # 5. Thử đọc CSV / TSV / Text phân tách (thử nhiều encoding & delimiter)
+  for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "cp1252", "latin1", "utf-16"):
     for sep in ("\t", ",", ";", "|"):
-      try:
-        df = pd.read_csv(
-            io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
-        )
-        if df.shape[1] > 1:
-          return df
-      except Exception:
-        continue
+      for skip in (0, 1, 2, 3, 4, 5):
+        try:
+          df = pd.read_csv(
+              io.BytesIO(raw_bytes),
+              encoding=enc,
+              sep=sep,
+              skiprows=skip,
+              engine="python",
+          )
+          if df.shape[1] > 1 and len(df) > 0:
+            return df
+        except Exception:
+          continue
 
   raise ValueError(
-      f"Không thể đọc file '{file_name}'. File có thể bị mã hóa bảo mật"
-      " (Password/IRM/DRM) hoặc sai cấu trúc."
+      f"Không thể đọc file '{file_name}'. Vui lòng kiểm tra lại định dạng file"
+      " hoặc mở file bằng Excel rồi Save As lại thành .xlsx."
   )
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def process_data(
     act_bytes: bytes, act_name: str, didw_bytes: bytes, didw_name: str
 ):
@@ -215,18 +232,22 @@ def process_data(
 
 st.sidebar.header("📁 Upload Raw Data")
 uploaded_act = st.sidebar.file_uploader(
-    "Upload Activity Detail (.xlsx)", type=["xlsx", "xls", "csv", "xml"]
+    "Upload Activity Detail (.xlsx)", type=["xlsx", "xls", "xlsb", "csv", "xml"]
 )
 uploaded_didw = st.sidebar.file_uploader(
-    "Upload DIDW (.xlsx)", type=["xlsx", "xls", "csv", "xml"]
+    "Upload DIDW (.xlsx)", type=["xlsx", "xls", "xlsb", "csv", "xml"]
 )
 
-show_debug = st.sidebar.checkbox("🔬 Xem header raw của file khi lỗi", value=True)
-if show_debug and uploaded_act is not None:
-  preview_bytes = uploaded_act.getvalue()[:250]
-  st.sidebar.caption("Activity Detail - 250 bytes đầu:")
-  st.sidebar.code(str(preview_bytes))
-  st.sidebar.code(preview_bytes.decode("utf-8", errors="replace"))
+show_debug = st.sidebar.checkbox("🔬 Xem header raw của file", value=False)
+if show_debug:
+  if uploaded_act is not None:
+    p_act = uploaded_act.getvalue()[:200]
+    st.sidebar.caption("Activity Detail (200 bytes đầu):")
+    st.sidebar.code(str(p_act))
+  if uploaded_didw is not None:
+    p_didw = uploaded_didw.getvalue()[:200]
+    st.sidebar.caption("DIDW (200 bytes đầu):")
+    st.sidebar.code(str(p_didw))
 
 fallback_act = "20261106_Activity Detail(Attendee included).xlsx"
 fallback_didw = "DIDW_12T (41).xlsx"
