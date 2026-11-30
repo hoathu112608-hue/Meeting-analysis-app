@@ -47,16 +47,42 @@ STAGE_COLS_DIDW = [
 
 
 def _norm(val) -> str:
-  if pd.isna(val):
+  if val is None or isinstance(val, (list, tuple, dict, pd.Series, pd.DataFrame)):
     return ""
+  try:
+    if pd.isna(val):
+      return ""
+  except Exception:
+    pass
   s = str(val).strip().lower()
   if s in ("nan", "none", "nat"):
     return ""
   return re.sub(r"\s+", " ", s)
 
 
-def _parse_dates_series(series: pd.Series) -> pd.Series:
-  """Chuyển cột ngày an toàn, hỗ trợ cả chuỗi ngày lẫn số serial ngày của Excel."""
+def _dedup_columns(cols) -> list:
+  seen = {}
+  result = []
+  for c in cols:
+    base = str(c).strip(".").strip()
+    if not base:
+      base = "Unnamed"
+    if base not in seen:
+      seen[base] = 0
+      result.append(base)
+    else:
+      seen[base] += 1
+      result.append(f"{base}.{seen[base]}")
+  return result
+
+
+def _parse_dates_series(series) -> pd.Series:
+  """Chuyển cột ngày an toàn sang Series datetime64 đã normalize."""
+  if isinstance(series, pd.DataFrame):
+    series = series.iloc[:, 0]
+  if not isinstance(series, pd.Series):
+    series = pd.Series(series)
+
   s_num = pd.to_numeric(series, errors="coerce")
   dt_from_num = pd.to_datetime(
       s_num, unit="D", origin="1899-12-30", errors="coerce"
@@ -64,7 +90,7 @@ def _parse_dates_series(series: pd.Series) -> pd.Series:
   valid_serial = s_num.notna() & (s_num >= 25000) & (s_num <= 60000)
   dt_direct = pd.to_datetime(series, errors="coerce")
   result = dt_direct.where(~valid_serial, dt_from_num)
-  return result.dt.normalize()
+  return pd.to_datetime(result, errors="coerce").dt.normalize()
 
 
 def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
@@ -80,14 +106,14 @@ def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
       continue
 
     stage_norm = _norm(stage)
-    # Ưu tiên cột khớp '<stage>.1'
     if f"{stage_norm}.1" in cols_norm_map:
       resolved.append(cols_norm_map[f"{stage_norm}.1"])
       continue
 
-    # Tìm các cột có chứa tên stage (ưu tiên cột có .1 hoặc có chữ date)
     candidates = [
-        c for c in cols if stage_norm and re.search(rf"\b{re.escape(stage_norm)}\b", _norm(c))
+        c
+        for c in cols
+        if stage_norm and re.search(rf"\b{re.escape(stage_norm)}\b", _norm(c))
     ]
     if not candidates:
       candidates = [c for c in cols if stage_norm and stage_norm in _norm(c)]
@@ -201,14 +227,14 @@ def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
           header_idx = idx_r
 
       raw_headers = dense_rows[header_idx]
-      headers = [
+      headers = _dedup_columns([
           (
               str(h).strip()
               if h is not None and str(h).strip() != ""
               else f"Col_{i}"
           )
           for i, h in enumerate(raw_headers)
-      ]
+      ])
       data_rows = dense_rows[header_idx + 1 :]
       df = pd.DataFrame(data_rows, columns=headers).dropna(how="all")
 
@@ -287,30 +313,41 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act = read_excel_from_bytes(act_bytes)
   df_didw = read_excel_from_bytes(didw_bytes)
 
-  df_act.columns = [str(c).strip(".").strip() for c in df_act.columns]
-  df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
+  df_act.columns = _dedup_columns(df_act.columns)
+  df_didw.columns = _dedup_columns(df_didw.columns)
 
   if "Sector" in df_act.columns:
-    df_act = df_act[df_act["Sector"].astype(str).str.upper().str.strip() == "LT"]
+    s_col = df_act["Sector"]
+    if isinstance(s_col, pd.DataFrame):
+      s_col = s_col.iloc[:, 0]
+    df_act = df_act[s_col.astype(str).str.upper().str.strip() == "LT"]
 
   if "Sector" in df_didw.columns:
-    df_didw = df_didw[
-        df_didw["Sector"].astype(str).str.upper().str.strip() == "LT"
-    ]
+    s_col_d = df_didw["Sector"]
+    if isinstance(s_col_d, pd.DataFrame):
+      s_col_d = s_col_d.iloc[:, 0]
+    df_didw = df_didw[s_col_d.astype(str).str.upper().str.strip() == "LT"]
   elif "Div" in df_didw.columns:
-    df_didw = df_didw[df_didw["Div"].astype(str).str.upper().str.contains("LT")]
+    div_col = df_didw["Div"]
+    if isinstance(div_col, pd.DataFrame):
+      div_col = div_col.iloc[:, 0]
+    df_didw = df_didw[div_col.astype(str).str.upper().str.contains("LT")]
 
   meeting_types = ["meeting", "meeting(on-line)", "meeting online"]
   meal_types = ["meal"]
   valid_types = meeting_types + meal_types
 
+  type_col = df_act["Type"]
+  if isinstance(type_col, pd.DataFrame):
+    type_col = type_col.iloc[:, 0]
+
   df_act_clean = df_act[
-      df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
+      type_col.astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = _parse_dates_series(df_act_clean["Date"])
 
   def get_act_category(t):
-    t_str = str(t).lower().strip()
+    t_str = _norm(t)
     if t_str in meal_types:
       return "Meal"
     return "Meeting"
