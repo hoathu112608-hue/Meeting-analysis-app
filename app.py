@@ -6,7 +6,7 @@ import pandas as pd
 import plotly.express as px
 from openpyxl.chart import BarChart, Reference
 from openpyxl.chart.label import DataLabelList
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import streamlit as st
 
@@ -296,7 +296,7 @@ def stage_pivot_df(chart_df: pd.DataFrame, stage_col_name: str = "Assigned_Stage
     return piv
 
 
-def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
+def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 400):
     fig = px.bar(
         chart_df,
         x="Project Stage",
@@ -308,46 +308,62 @@ def build_app_bar_fig(chart_df: pd.DataFrame, title: str, height: int = 380):
             "Project Stage": ALL_STAGES,
             "Activity_Category": ["Meeting", "Meal"],
         },
-        color_discrete_map={"Meeting": "#4F81BD", "Meal": "#C0504D"},
+        color_discrete_map={"Meeting": "#1D4ED8", "Meal": "#DC2626"},
         title=title,
     )
     fig.update_traces(
         textposition="outside",
-        textfont=dict(size=11, color="#1A202C"),
-        marker_line_width=0.5,
+        textfont=dict(size=11, color="#0F172A"),
+        marker_line_width=0.6,
         marker_line_color="#FFFFFF",
+        cliponaxis=False,
     )
     max_y = int(chart_df["Count"].max()) if not chart_df.empty else 0
-    y_upper = max(10, int(max_y * 1.18))
+    y_upper = max(10, int(np.ceil(max_y * 1.22)))
     fig.update_layout(
         template="plotly_white",
-        font=dict(family="Arial, sans-serif", size=12, color="#1A202C"),
-        title=dict(text=title, font=dict(size=16, color="#0F172A"), x=0.01, xanchor="left"),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(family="Inter, Arial, sans-serif", size=12, color="#1E293B"),
+        title=dict(
+            text=title,
+            font=dict(size=16, color="#0F172A"),
+            x=0.0,
+            xanchor="left",
+        ),
         xaxis=dict(
-            title="Project Stage",
-            tickangle=-18,
+            title=dict(text="Project Stage", font=dict(size=12, color="#334155")),
+            tickfont=dict(size=11, color="#1E293B"),
+            tickangle=-15,
             showgrid=False,
+            showline=True,
             linecolor="#CBD5E1",
+            linewidth=1,
         ),
         yaxis=dict(
-            title="Count",
+            title=dict(text="Count", font=dict(size=12, color="#334155")),
+            tickfont=dict(size=11, color="#475569"),
             range=[0, y_upper],
-            gridcolor="#E2E8F0",
+            showgrid=True,
+            gridcolor="#F1F5F9",
+            gridwidth=1,
             zeroline=True,
             zerolinecolor="#94A3B8",
+            zerolinewidth=1,
         ),
         legend=dict(
-            title="Activity Type",
+            title=dict(text="Activity", font=dict(size=12, color="#334155")),
             orientation="h",
             yanchor="bottom",
-            y=1.02,
+            y=1.03,
             xanchor="right",
             x=1.0,
+            bgcolor="rgba(255,255,255,0.8)",
         ),
         height=height,
-        margin=dict(t=68, b=48, l=52, r=24),
-        bargap=0.22,
-        bargroupgap=0.08,
+        margin=dict(t=76, b=54, l=56, r=24),
+        bargap=0.24,
+        bargroupgap=0.1,
     )
     return fig
 
@@ -360,26 +376,67 @@ def sidebar_cascading_select(label: str, options_without_all: list[str], key: st
 
 
 def style_summary_table(ws, start_row: int, df_tbl: pd.DataFrame):
-    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="000000")
-    body_font = Font(name="Calibri", size=11, color="000000")
+    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    body_font = Font(name="Calibri", size=11, color="0F172A")
+    total_font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    top_bottom_heavy = Side(border_style="medium", color="1E3A8A")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    total_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=top_bottom_heavy)
 
     for c_idx, col_name in enumerate(df_tbl.columns, start=1):
         cell = ws.cell(row=start_row, column=c_idx, value=col_name)
         cell.fill = header_fill
         cell.font = header_font
-        cell.alignment = Alignment(horizontal="left" if c_idx == 1 else "right", vertical="center")
+        cell.border = cell_border
+        cell.alignment = Alignment(
+            horizontal="left" if c_idx == 1 else "right", vertical="center"
+        )
+    ws.row_dimensions[start_row].height = 24
 
     for r_offset, row in enumerate(df_tbl.itertuples(index=False), start=1):
         r_idx = start_row + r_offset
+        ws.row_dimensions[r_idx].height = 20
+        is_zebra = r_offset % 2 == 0
         for c_idx, val in enumerate(row, start=1):
             cell = ws.cell(row=r_idx, column=c_idx, value=val)
             cell.font = body_font
+            cell.border = cell_border
+            if is_zebra:
+                cell.fill = zebra_fill
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
+
+    # Thêm dòng Total ngay cuối bảng
+    tot_row = start_row + len(df_tbl) + 1
+    ws.row_dimensions[tot_row].height = 22
+    c1 = ws.cell(row=tot_row, column=1, value="Total")
+    c1.font = total_font
+    c1.fill = total_fill
+    c1.border = total_border
+    c1.alignment = Alignment(horizontal="left", vertical="center")
+
+    for c_idx in range(2, len(df_tbl.columns) + 1):
+        col_let = get_column_letter(c_idx)
+        cell = ws.cell(
+            row=tot_row,
+            column=c_idx,
+            value=f"=SUM({col_let}{start_row + 1}:{col_let}{start_row + len(df_tbl)})",
+        )
+        cell.font = total_font
+        cell.fill = total_fill
+        cell.border = total_border
+        cell.alignment = Alignment(horizontal="right", vertical="center")
+        cell.number_format = "#,##0"
+
+    return tot_row
 
 
 def add_clean_barchart_to_sheet(
@@ -393,31 +450,30 @@ def add_clean_barchart_to_sheet(
     val_start_row: int,
     val_end_row: int,
     anchor_cell: str,
-    width_cm: float = 34.0,
-    height_cm: float = 15.5,
+    width_cm: float = 38.0,
+    height_cm: float = 16.5,
 ):
     chart = BarChart()
     chart.type = "col"
     chart.style = 2
     chart.grouping = "clustered"
-    chart.overlap = -15
-    chart.gapWidth = 90
+    chart.overlap = -20
+    chart.gapWidth = 110
     chart.title = title
     chart.y_axis.title = "Count"
     chart.x_axis.title = "Project Stage"
     chart.width = width_cm
     chart.height = height_cm
 
-    # Đảm bảo trục hoành hiển thị rõ từng giai đoạn, không bị ẩn tick
     chart.x_axis.delete = False
     chart.y_axis.delete = False
     chart.x_axis.majorGridlines = None
+    chart.y_axis.majorGridlines = None
     chart.x_axis.tickLblPos = "low"
+    chart.y_axis.tickLblPos = "nextTo"
 
-    # Legend đặt phía trên/gọn không che cột
-    chart.legend.position = "r"
+    chart.legend.position = "t"
 
-    # Nhãn số liệu trên đầu từng cột
     chart.dataLabels = DataLabelList()
     chart.dataLabels.showVal = True
     chart.dataLabels.showCatName = False
@@ -442,23 +498,25 @@ def add_clean_barchart_to_sheet(
     chart.set_categories(cats_ref)
 
     if len(chart.series) >= 1:
-        chart.series[0].graphicalProperties.solidFill = "4F81BD"
+        chart.series[0].graphicalProperties.solidFill = "1D4ED8"
+        chart.series[0].graphicalProperties.line.solidFill = "FFFFFF"
     if len(chart.series) >= 2:
-        chart.series[1].graphicalProperties.solidFill = "C0504D"
+        chart.series[1].graphicalProperties.solidFill = "DC2626"
+        chart.series[1].graphicalProperties.line.solidFill = "FFFFFF"
 
     ws.add_chart(chart, anchor_cell)
 
 
-def auto_fit_columns(ws, max_col_index: int = 8):
+def auto_fit_columns(ws, max_col_index: int = 3):
     for c_idx in range(1, max_col_index + 1):
         col_letter = get_column_letter(c_idx)
         max_len = 0
         for row in ws.iter_rows(min_col=c_idx, max_col=c_idx, values_only=True):
             val = row[0]
-            if val is not None:
+            if val is not None and not str(val).startswith("="):
                 max_len = max(max_len, len(str(val)))
-        current_w = ws.column_dimensions[col_letter].width or 10
-        ws.column_dimensions[col_letter].width = max(current_w, min(42, max_len + 4))
+        current_w = ws.column_dimensions[col_letter].width or 12
+        ws.column_dimensions[col_letter].width = max(current_w, min(36, max_len + 5))
 
 
 def build_report_excel_like_template(
@@ -491,21 +549,23 @@ def build_report_excel_like_template(
             val_start_row=1,
             val_end_row=1 + len(glob_tbl),
             anchor_cell="E2",
-            width_cm=36.0,
-            height_cm=16.0,
+            width_cm=38.0,
+            height_cm=16.5,
         )
         auto_fit_columns(ws_glob, max_col_index=3)
 
-        # 2. Region Breakdown (mỗi Region 1 bảng bên trái + 1 biểu đồ bên phải, căn cách dòng thoáng)
+        # 2. Region Breakdown
         ws_reg = wb.create_sheet(title="Region Breakdown")
         ws_reg.views.sheetView[0].showGridLines = True
         curr_row = 1
         for reg_name, rdf in region_charts:
             sec_cell = ws_reg.cell(row=curr_row, column=1, value=f"Region: {reg_name}")
-            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
+            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
+            ws_reg.row_dimensions[curr_row].height = 24
+
             tbl_start = curr_row + 1
             rtbl = stage_pivot_df(rdf, "Assigned_Stage")
-            style_summary_table(ws_reg, start_row=tbl_start, df_tbl=rtbl)
+            tot_r = style_summary_table(ws_reg, start_row=tbl_start, df_tbl=rtbl)
             tbl_end = tbl_start + len(rtbl)
 
             add_clean_barchart_to_sheet(
@@ -519,22 +579,24 @@ def build_report_excel_like_template(
                 val_start_row=tbl_start,
                 val_end_row=tbl_end,
                 anchor_cell=f"E{curr_row}",
-                width_cm=36.0,
-                height_cm=15.0,
+                width_cm=38.0,
+                height_cm=16.0,
             )
-            curr_row = max(tbl_end + 4, curr_row + 32)
+            curr_row = max(tot_r + 3, curr_row + 34)
         auto_fit_columns(ws_reg, max_col_index=3)
 
-        # 3. Sales Breakdown (mỗi Sales 1 bảng bên trái + 1 biểu đồ bên phải, căn cách dòng thoáng)
+        # 3. Sales Breakdown
         ws_sls = wb.create_sheet(title="Sales Breakdown")
         ws_sls.views.sheetView[0].showGridLines = True
         curr_row = 1
         for sls_name, sdf in sales_charts:
             sec_cell = ws_sls.cell(row=curr_row, column=1, value=f"Sales Member: {sls_name}")
-            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
+            sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
+            ws_sls.row_dimensions[curr_row].height = 24
+
             tbl_start = curr_row + 1
             stbl = stage_pivot_df(sdf, "Assigned_Stage")
-            style_summary_table(ws_sls, start_row=tbl_start, df_tbl=stbl)
+            tot_r = style_summary_table(ws_sls, start_row=tbl_start, df_tbl=stbl)
             tbl_end = tbl_start + len(stbl)
 
             add_clean_barchart_to_sheet(
@@ -548,13 +610,12 @@ def build_report_excel_like_template(
                 val_start_row=tbl_start,
                 val_end_row=tbl_end,
                 anchor_cell=f"E{curr_row}",
-                width_cm=36.0,
-                height_cm=15.0,
+                width_cm=38.0,
+                height_cm=16.0,
             )
-            curr_row = max(tbl_end + 4, curr_row + 32)
+            curr_row = max(tot_r + 3, curr_row + 34)
         auto_fit_columns(ws_sls, max_col_index=3)
 
-        # Sắp xếp thứ tự sheet đúng theo ảnh mẫu
         desired_order = [
             "Global Summary",
             "Region Breakdown",
@@ -673,7 +734,7 @@ if act_file and didw_file:
         build_app_bar_fig(
             overview_df,
             "Global Overview (LT): Meeting & Meal Frequency by Project Stage",
-            height=400,
+            height=410,
         ),
         use_container_width=True,
     )
@@ -689,7 +750,7 @@ if act_file and didw_file:
             df_reg = df_f[df_f["Region"] == reg]
             reg_df = make_stage_chart_df(df_reg)
             st.plotly_chart(
-                build_app_bar_fig(reg_df, f"Region (LT): {reg}", height=360),
+                build_app_bar_fig(reg_df, f"Region (LT): {reg}", height=370),
                 use_container_width=True,
             )
             region_chart_data.append((reg, reg_df))
@@ -705,7 +766,7 @@ if act_file and didw_file:
             df_sls = df_f[df_f["Sales Member"] == sls]
             sls_df = make_stage_chart_df(df_sls)
             st.plotly_chart(
-                build_app_bar_fig(sls_df, f"Sales Member (LT): {sls}", height=360),
+                build_app_bar_fig(sls_df, f"Sales Member (LT): {sls}", height=370),
                 use_container_width=True,
             )
             sales_chart_data.append((sls, sls_df))
