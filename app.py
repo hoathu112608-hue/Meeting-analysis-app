@@ -55,6 +55,17 @@ def _norm(val) -> str:
   return re.sub(r"\s+", " ", s)
 
 
+def _parse_dates_series(series: pd.Series) -> pd.Series:
+  """Chuyển cột ngày an toàn, hỗ trợ cả chuỗi ngày lẫn số serial ngày của Excel."""
+  s_num = pd.to_numeric(series, errors="coerce")
+  dt_from_num = pd.to_datetime(s_num, unit="D", origin="1899-12-30", errors="coerce")
+  # Chỉ nhận số serial trong khoảng hợp lý (năm ~1990-2040 => 32874 đến 51137)
+  valid_serial = s_num.notna() & (s_num >= 25000) & (s_num <= 60000)
+  dt_direct = pd.to_datetime(series, errors="coerce")
+  result = dt_direct.where(~valid_serial, dt_from_num)
+  return result.dt.normalize()
+
+
 def _col_ref_to_idx(cell_ref: str) -> int:
   letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
   idx = 0
@@ -256,9 +267,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   df_act_clean = df_act[
       df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
-  df_act_clean["Date"] = pd.to_datetime(
-      df_act_clean["Date"], errors="coerce"
-  ).dt.normalize()
+  df_act_clean["Date"] = _parse_dates_series(df_act_clean["Date"])
 
   def get_act_category(t):
     t_str = str(t).lower().strip()
@@ -272,15 +281,14 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
 
   for col in STAGE_COLS_DIDW:
     if col in df_didw.columns:
-      df_didw[col] = pd.to_datetime(
-          df_didw[col], errors="coerce"
-      ).dt.normalize()
+      df_didw[col] = _parse_dates_series(df_didw[col])
 
   didw_sales_pjt_dict = {}
   didw_sales_cust_dict = {}
   didw_pjt_dict = {}
   didw_cust_dict = {}
 
+  didw_rows_with_dates = 0
   for _, didw_row in df_didw.iterrows():
     sales = _norm(didw_row.get("Sales Member"))
     pjt = _norm(didw_row.get("Project Name"))
@@ -295,6 +303,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
     if not stages_dates:
       continue
 
+    didw_rows_with_dates += 1
     item = {"stages": stages_dates}
     if sales and pjt and (sales, pjt) not in didw_sales_pjt_dict:
       didw_sales_pjt_dict[(sales, pjt)] = item
@@ -305,6 +314,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
     if cust and cust not in didw_cust_dict:
       didw_cust_dict[cust] = item
 
+  matched_key_count = 0
   assigned_stages = []
   for _, act_row in df_act_clean.iterrows():
     sales = _norm(act_row.get("Sales Member"))
@@ -326,6 +336,7 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
         matched_item = didw_cust_dict.get(cust)
 
       if matched_item:
+        matched_key_count += 1
         dates = matched_item["stages"]
         for i in range(len(dates)):
           s_name, s_date = dates[i]
@@ -339,7 +350,13 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
     assigned_stages.append(assigned_stage)
 
   df_act_clean["Assigned_Stage"] = assigned_stages
-  return df_act_clean, df_didw
+  diag_info = {
+      "didw_rows_with_dates": didw_rows_with_dates,
+      "matched_key_count": matched_key_count,
+      "didw_cols": list(df_didw.columns),
+      "act_cols": list(df_act_clean.columns),
+  }
+  return df_act_clean, df_didw, diag_info
 
 
 st.sidebar.header("📁 Upload Raw Data")
@@ -374,7 +391,7 @@ if isinstance(default_didw, str) and not os.path.exists(default_didw):
 try:
   act_bytes = _to_bytes(default_act)
   didw_bytes = _to_bytes(default_didw)
-  df_processed, df_didw_raw = process_data(act_bytes, didw_bytes)
+  df_processed, df_didw_raw, diag_info = process_data(act_bytes, didw_bytes)
 
   st.sidebar.markdown("---")
   st.sidebar.header("🔍 Filters")
@@ -435,6 +452,12 @@ try:
           (df_filtered["Date"].dt.date >= start_date)
           & (df_filtered["Date"].dt.date <= end_date)
       ]
+
+    with st.expander("🩺 Chẩn đoán khớp dữ liệu DIDW & Activity"):
+      st.write("Số dòng DIDW có ít nhất 1 ngày stage:", diag_info["didw_rows_with_dates"])
+      st.write("Số dòng Activity khớp được khóa với DIDW:", diag_info["matched_key_count"])
+      st.write("Các cột DIDW có ngày stage:", [c for c in STAGE_COLS_DIDW if c in diag_info["didw_cols"]])
+      st.write("Tên cột DIDW:", diag_info["didw_cols"])
 
     # --- MAIN DASHBOARD ---
     col1, col2, col3 = st.columns(3)
