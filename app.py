@@ -1,3 +1,7 @@
+with open(
+    "2025~2026_Activity Detail(Attendee included).xlsx", "rb"
+) as f:
+  st.code(f.read(300).decode("utf-8", errors="replace"))
 import io
 import os
 import openpyxl
