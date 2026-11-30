@@ -1,9 +1,10 @@
 import io
-import pandas as pd
-import plotly.express as px
+import os
 import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.utils.dataframe import dataframe_to_rows
+import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 st.set_page_config(
@@ -42,13 +43,69 @@ STAGE_COLS_DIDW = [
 ]
 
 
+def read_flexible_file(file_input):
+  """Đọc được cả UploadedFile của Streamlit lẫn đường dẫn file trên máy,
+
+  tự động xử lý nếu file hệ thống thực chất là .xlsx, .xls, HTML hoặc CSV.
+  """
+  if isinstance(file_input, str):
+    if not os.path.exists(file_input):
+      raise FileNotFoundError(f"Không tìm thấy file mặc định: {file_input}")
+    with open(file_input, "rb") as f:
+      raw_bytes = f.read()
+    file_name = file_input
+  else:
+    raw_bytes = file_input.getvalue()
+    file_name = getattr(file_input, "name", "uploaded_file")
+
+  # 1. Thử đọc chuẩn .xlsx (OpenXML)
+  try:
+    return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+  except Exception:
+    pass
+
+  # 2. Thử đọc định dạng .xls cũ (Excel 97-2003)
+  try:
+    return pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd")
+  except Exception:
+    pass
+
+  # 3. Thử đọc nếu ruột file thực chất là bảng HTML (rất hay gặp khi xuất từ ERP/SAP/Web)
+  try:
+    tables = pd.read_html(io.BytesIO(raw_bytes))
+    if tables:
+      # Chọn bảng có nhiều dòng nhất (tránh lấy nhầm bảng tiêu đề phụ ở đầu trang)
+      best_table = max(tables, key=lambda t: t.shape[0] * t.shape[1])
+      return best_table
+  except Exception:
+    pass
+
+  # 4. Thử đọc nếu ruột file thực chất là CSV / TSV / Text phân tách
+  for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+    for sep in ("\t", ",", ";", "|"):
+      try:
+        df = pd.read_csv(
+            io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
+        )
+        if df.shape[1] > 1:
+          return df
+      except Exception:
+        continue
+
+  raise ValueError(
+      f"Không thể đọc file '{file_name}'. File có thể bị mã hóa bảo mật"
+      " (Password/IRM) hoặc sai cấu trúc."
+  )
+
+
 @st.cache_data
 def process_data(file_act, file_didw):
-  df_act = pd.read_excel(file_act)
-  df_didw = pd.read_excel(file_didw)
+  df_act_raw = read_flexible_file(file_act)
+  df_didw = read_flexible_file(file_didw)
 
-  df_act.columns = [c.strip(".").strip() for c in df_act.columns]
-  df_didw.columns = [c.strip(".").strip() for c in df_didw.columns]
+  df_act = df_act_raw.copy()
+  df_act.columns = [str(c).strip(".").strip() for c in df_act.columns]
+  df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
 
   if "Sector" in df_act.columns:
     df_act = df_act[df_act["Sector"].astype(str).str.upper() == "LT"]
@@ -63,7 +120,7 @@ def process_data(file_act, file_didw):
   valid_types = meeting_types + meal_types
 
   df_act_clean = df_act[
-      df_act["Type"].astype(str).str.lower().isin(valid_types)
+      df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = pd.to_datetime(
       df_act_clean["Date"], errors="coerce"
@@ -135,14 +192,17 @@ def process_data(file_act, file_didw):
     assigned_stages.append(assigned_stage)
 
   df_act_clean["Assigned_Stage"] = assigned_stages
-  return df_act_clean, df_didw
+  # Trả về thêm df_act_raw để dùng khi xuất Sheet 5 (không cần đọc lại file từ đĩa)
+  return df_act_clean, df_didw, df_act_raw
 
 
 st.sidebar.header("📁 Upload Raw Data")
 uploaded_act = st.sidebar.file_uploader(
-    "Upload Activity Detail (.xlsx)", type=["xlsx"]
+    "Upload Activity Detail (.xlsx)", type=["xlsx", "xls", "csv"]
 )
-uploaded_didw = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
+uploaded_didw = st.sidebar.file_uploader(
+    "Upload DIDW (.xlsx)", type=["xlsx", "xls", "csv"]
+)
 
 default_act = (
     uploaded_act
@@ -154,7 +214,9 @@ default_didw = (
 )
 
 try:
-  df_processed, df_didw_raw = process_data(default_act, default_didw)
+  df_processed, df_didw_raw, df_act_original = process_data(
+      default_act, default_didw
+  )
 
   st.sidebar.markdown("---")
   st.sidebar.header("🔍 Filters")
@@ -389,7 +451,7 @@ try:
     chart_global.width = 24
     ws_global.add_chart(chart_global, "F2")
 
-    # Sheet 2: Region Breakdown (Khoảng cách an toàn chống đè biểu đồ)
+    # Sheet 2: Region Breakdown
     if region_data_dict:
       ws_region = wb.create_sheet(title="Region Breakdown")
       curr_row = 1
@@ -433,10 +495,9 @@ try:
         chart_r.width = 22
         ws_region.add_chart(chart_r, f"F{table_start_row}")
 
-        # Tăng khoảng cách cách biệt an toàn (22 dòng trống) để các biểu đồ không bao giờ chạm nhau
         curr_row = table_start_row + 22
 
-    # Sheet 3: Sales Breakdown (Khoảng cách an toàn chống đè biểu đồ)
+    # Sheet 3: Sales Breakdown
     if sales_data_dict:
       ws_sales = wb.create_sheet(title="Sales Breakdown")
       curr_row_s = 1
@@ -480,7 +541,6 @@ try:
         chart_s.width = 22
         ws_sales.add_chart(chart_s, f"F{table_start_s}")
 
-        # Tăng khoảng cách cách biệt an toàn (22 dòng trống) cho từng sales
         curr_row_s = table_start_s + 22
 
     # Sheet 4: Filtered Details
@@ -491,9 +551,9 @@ try:
     for r in dataframe_to_rows(df_details_export, index=False, header=True):
       ws_details.append(r)
 
-    # Sheet 5: Original Raw Data
+    # Sheet 5: Original Raw Data (Dùng luôn df_act_original đã đọc ở trên, không bị lỗi đọc lại file)
     ws_raw = wb.create_sheet(title="Original Raw Data")
-    df_raw_export = pd.read_excel(default_act)
+    df_raw_export = df_act_original.copy()
     if "Date" in df_raw_export.columns:
       df_raw_export["Date"] = df_raw_export["Date"].astype(str)
     for r in dataframe_to_rows(df_raw_export, index=False, header=True):
