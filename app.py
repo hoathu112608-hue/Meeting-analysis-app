@@ -1,28 +1,16 @@
 import io
-import os
-import re
-import xml.etree.ElementTree as ET
 import zipfile
-import openpyxl
-from openpyxl.chart import BarChart, Reference
-from openpyxl.utils.dataframe import dataframe_to_rows
+import xml.etree.ElementTree as ET
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(
-    page_title="Meeting Analysis App",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
+st.set_page_config(page_title="Meeting Analysis App (LT)", layout="wide")
 st.title("📊 Meeting Analysis App")
-st.markdown(
-    "Management and tracking application for sales meeting & meal frequency by"
-    " project stage (Division: LT)"
-)
+st.caption("Báo cáo tần suất Meeting & Meal của từng Sales theo 9 giai đoạn dự án (khối Plan màu vàng) và Non-Relevant")
 
-STAGES = [
+STAGES_9 = [
     "Chance",
     "Get Design info",
     "Design In",
@@ -33,914 +21,306 @@ STAGES = [
     "Design Win",
     "PO",
 ]
-STAGE_COLS_DIDW = [
-    "Chance.1",
-    "Get Design info.1",
-    "Design In.1",
-    "1st quotation.1",
-    "Approval Sample.1",
-    "Final Quotation.1",
-    "Reliability Approval.1",
-    "Design Win.1",
-    "PO.1",
-]
-STAGE_ORDER_MAP = {name: idx for idx, name in enumerate(STAGES)}
+ALL_STAGES = STAGES_9 + ["Non-Relevant"]
 
 
-def _norm(val) -> str:
-  if val is None or isinstance(
-      val, (list, tuple, dict, pd.Series, pd.DataFrame)
-  ):
-    return ""
-  try:
-    if pd.isna(val):
-      return ""
-  except Exception:
-    pass
-  s = str(val).strip().lower()
-  if s in ("nan", "none", "nat", "", "-"):
-    return ""
-  return re.sub(r"\s+", " ", s)
+def read_excel_positional(uploaded_file, sheet_index: int = 1) -> pd.DataFrame:
+    """Đọc .xlsx theo vị trí cột để tránh lỗi trùng tên cột (Plan vs DO) và lỗi kiểu dữ liệu."""
+    raw_bytes = uploaded_file.getvalue()
+    ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as z:
+        shared_strings = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall("main:si", ns):
+                txt = "".join(
+                    t.text or ""
+                    for t in si.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")
+                )
+                shared_strings.append(txt)
+
+        wb_root = ET.fromstring(z.read("xl/workbook.xml"))
+        rels_root = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rel_map = {
+            rel.attrib["Id"]: rel.attrib["Target"]
+            for rel in rels_root
+            if "Id" in rel.attrib and "Target" in rel.attrib
+        }
+        sheets = wb_root.findall(".//main:sheet", ns)
+        idx = max(0, min(sheet_index - 1, len(sheets) - 1))
+        r_id = sheets[idx].attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        target = rel_map.get(r_id, "xl/worksheets/sheet1.xml")
+        if not target.startswith("xl/"):
+            target = "xl/" + target.lstrip("/")
+
+        s_root = ET.fromstring(z.read(target))
+        rows = []
+        for row_el in s_root.findall(".//main:sheetData/main:row", ns):
+            vals = []
+            for c_el in row_el.findall("main:c", ns):
+                t_attr = c_el.attrib.get("t", "")
+                v_el = c_el.find("main:v", ns)
+                is_el = c_el.find("main:is", ns)
+                val = None
+                if t_attr == "s" and v_el is not None and v_el.text is not None:
+                    s_idx = int(v_el.text)
+                    if 0 <= s_idx < len(shared_strings):
+                        val = shared_strings[s_idx]
+                elif t_attr == "inlineStr" and is_el is not None:
+                    val = "".join(
+                        t.text or ""
+                        for t in is_el.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")
+                    )
+                elif v_el is not None and v_el.text is not None:
+                    val = v_el.text
+                vals.append(val)
+            rows.append(vals)
+
+    if not rows:
+        return pd.DataFrame()
+
+    raw_headers = [
+        str(h).strip() if h is not None and str(h).strip() != "" else f"col_{i}"
+        for i, h in enumerate(rows[0])
+    ]
+    seen = {}
+    headers = []
+    for h in raw_headers:
+        if h in seen:
+            seen[h] += 1
+            headers.append(f"{h}_{seen[h]}")
+        else:
+            seen[h] = 1
+            headers.append(h)
+
+    max_len = max([len(headers)] + [len(r) for r in rows[1:]])
+    if len(headers) < max_len:
+        headers += [f"col_{i}" for i in range(len(headers), max_len)]
+
+    records = [r + [None] * (len(headers) - len(r)) for r in rows[1:]]
+    return pd.DataFrame(records, columns=headers)
 
 
-def _norm_key(val) -> str:
-  s = _norm(val)
-  if not s:
-    return ""
-  return re.sub(r"[\s\-_/]+", " ", s).strip()
+def parse_date_series(series: pd.Series) -> pd.Series:
+    num = pd.to_numeric(series, errors="coerce")
+    # Loại trừ số lớn bất thường không phải serial ngày Excel (1900-2150 ~ 1..90000)
+    valid_serial = num.where((num >= 1) & (num <= 100000))
+    dt_serial = pd.to_datetime(valid_serial, unit="D", origin="1899-12-30", errors="coerce")
+    dt_text = pd.to_datetime(series.astype(str).str.strip(), errors="coerce")
+    return dt_serial.fillna(dt_text).dt.normalize()
 
 
-def _dedup_columns(cols) -> list:
-  seen = {}
-  result = []
-  for c in cols:
-    base = str(c).strip(".").strip()
-    if not base:
-      base = "Unnamed"
-    if base not in seen:
-      seen[base] = 0
-      result.append(base)
-    else:
-      seen[base] += 1
-      result.append(f"{base}.{seen[base]}")
-  return result
+def norm_text(val) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    return " ".join(str(val).strip().upper().split())
 
 
-def _as_series(col_obj) -> pd.Series:
-  if isinstance(col_obj, pd.Series):
-    return col_obj
-  if isinstance(col_obj, pd.DataFrame):
-    if col_obj.shape[1] == 1:
-      return col_obj.iloc[:, 0]
-    best_idx = 0
-    best_cnt = -1
-    for i in range(col_obj.shape[1]):
-      cnt = int(col_obj.iloc[:, i].notna().sum())
-      if cnt > best_cnt:
-        best_cnt = cnt
-        best_idx = i
-    return col_obj.iloc[:, best_idx]
-  return pd.Series(col_obj)
+def get_plan_stage_columns(df_didw: pd.DataFrame) -> list[str]:
+    """Lấy đúng 9 cột stage thuộc khối Plan (màu vàng), tránh khối DO phía sau."""
+    cols = []
+    for st in STAGES_9:
+        if st in df_didw.columns:
+            cols.append(st)
+        elif f"{st}_1" in df_didw.columns:
+            cols.append(f"{st}_1")
+    return cols
 
 
-def _parse_dates_series(series) -> pd.Series:
-  s = _as_series(series)
-  if s.empty:
-    return pd.to_datetime(s, errors="coerce")
+def build_project_intervals(df_didw: pd.DataFrame, plan_cols: list[str]):
+    """Xây dựng khoảng ngày [Start Date, End Date] của từng stage theo dự án."""
+    didw = df_didw.copy()
+    didw["_cust_key"] = didw["Customer Name"].apply(norm_text) if "Customer Name" in didw.columns else ""
+    didw["_pjt_key"] = didw["Project Name"].apply(norm_text) if "Project Name" in didw.columns else ""
 
-  parsed = pd.to_datetime(s, errors="coerce")
+    stage_dt_cols = []
+    for st, col_name in zip(STAGES_9, plan_cols):
+        dt_col = f"_dt_{st}"
+        didw[dt_col] = parse_date_series(didw[col_name])
+        stage_dt_cols.append((st, dt_col))
 
-  missing_mask = parsed.isna() & s.notna()
-  if missing_mask.any():
-    str_vals = (
-        s[missing_mask]
-        .astype(str)
-        .str.strip()
-        .replace({"": None, "nan": None, "NaT": None, "-": None})
-    )
-    for fmt in (
-        "%Y.%m.%d",
-        "%Y/%m/%d",
-        "%Y-%m-%d",
-        "%d.%m.%Y",
-        "%d/%m/%Y",
-        "%d-%m-%Y",
-        "%Y%m%d",
-    ):
-      still_na = parsed[missing_mask].isna()
-      if not still_na.any():
-        break
-      try_fmt = pd.to_datetime(
-          str_vals[still_na], format=fmt, errors="coerce"
-      )
-      parsed.loc[try_fmt.dropna().index] = try_fmt.dropna()
+    by_pjt = {}
+    by_cust = {}
 
-    still_na = parsed[missing_mask].isna()
-    if still_na.any():
-      try_dayfirst = pd.to_datetime(
-          str_vals[still_na], dayfirst=True, errors="coerce"
-      )
-      parsed.loc[try_dayfirst.dropna().index] = try_dayfirst.dropna()
-
-  still_na_all = parsed.isna() & s.notna()
-  if still_na_all.any():
-    s_num = pd.to_numeric(s[still_na_all], errors="coerce")
-    valid_serial = s_num.notna() & (s_num >= 20000) & (s_num <= 60000)
-    if valid_serial.any():
-      parsed.loc[s_num[valid_serial].index] = pd.to_datetime(
-          s_num[valid_serial],
-          unit="D",
-          origin="1899-12-30",
-          errors="coerce",
-      )
-
-  return pd.to_datetime(parsed, errors="coerce").dt.normalize()
-
-
-def _col_ref_to_idx(cell_ref: str) -> int:
-  letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
-  idx = 0
-  for ch in letters:
-    idx = idx * 26 + (ord(ch) - ord("A") + 1)
-  return max(0, idx - 1)
-
-
-def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
-  with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-    names = zf.namelist()
-    sheet_files = sorted(
-        [
-            n
-            for n in names
-            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
-        ],
-        key=lambda x: x,
-    )
-    if not sheet_files:
-      raise ValueError("Không tìm thấy sheet XML nào trong file ZIP")
-
-    shared_strings = []
-    if "xl/sharedStrings.xml" in names:
-      ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-      for si in ss_root.iter():
-        if si.tag.endswith("}si"):
-          texts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
-          shared_strings.append("".join(texts))
-
-    best_df = None
-    best_cells = 0
-
-    known_tokens = {
-        "sales member",
-        "project name",
-        "customer name",
-        "customer",
-        "sector",
-        "div",
-        "type",
-        "date",
-        "region",
-        "chance",
-        "chance.1",
-        "get design info",
-        "get design info.1",
-        "design in",
-        "design in.1",
-        "1st quotation",
-        "1st quotation.1",
-        "approval sample",
-        "approval sample.1",
-        "final quotation",
-        "final quotation.1",
-        "reliability approval",
-        "reliability approval.1",
-        "design win",
-        "design win.1",
-        "po",
-        "po.1",
-    }
-
-    for sf in sheet_files:
-      root = ET.fromstring(zf.read(sf))
-      parsed_rows = []
-      max_col = 0
-
-      for row_el in root.iter():
-        if not row_el.tag.endswith("}row"):
-          continue
-        row_map = {}
-        for c_el in row_el:
-          if not c_el.tag.endswith("}c"):
+    for _, row in didw.iterrows():
+        p_key = row["_pjt_key"]
+        c_key = row["_cust_key"]
+        pts = [(st, row[dt_col]) for st, dt_col in stage_dt_cols if pd.notna(row[dt_col])]
+        if not pts:
             continue
-          c_type = c_el.attrib.get("t", "")
-          c_ref = c_el.attrib.get("r", "")
-          col_idx = _col_ref_to_idx(c_ref) if c_ref else len(row_map)
 
-          val = None
-          if c_type == "inlineStr":
-            texts = [t.text or "" for t in c_el.iter() if t.tag.endswith("}t")]
-            val = "".join(texts)
-          else:
-            v_el = next((ch for ch in c_el if ch.tag.endswith("}v")), None)
-            if v_el is not None and v_el.text is not None:
-              raw_v = v_el.text.strip()
-              if c_type == "s":
-                try:
-                  s_idx = int(raw_v)
-                  val = (
-                      shared_strings[s_idx]
-                      if 0 <= s_idx < len(shared_strings)
-                      else raw_v
-                  )
-                except ValueError:
-                  val = raw_v
-              elif c_type == "b":
-                val = raw_v == "1"
-              else:
-                val = raw_v
-
-          if val is not None:
-            row_map[col_idx] = val
-            if col_idx + 1 > max_col:
-              max_col = col_idx + 1
-
-        if row_map:
-          parsed_rows.append(row_map)
-
-      if len(parsed_rows) < 2 or max_col == 0:
-        continue
-
-      dense_rows = [
-          [r.get(i, None) for i in range(max_col)] for r in parsed_rows
-      ]
-
-      header_idx = 0
-      best_score = -1
-      for idx_r, r_vals in enumerate(dense_rows[:15]):
-        non_empty = [
-            x for x in r_vals if x is not None and str(x).strip() != ""
-        ]
-        token_hits = sum(1 for x in non_empty if _norm(x) in known_tokens)
-        score = token_hits * 200 + len(non_empty)
-        if score > best_score and len(non_empty) >= 2:
-          best_score = score
-          header_idx = idx_r
-
-      raw_headers = dense_rows[header_idx]
-      headers = _dedup_columns([
-          (
-              str(h).strip()
-              if h is not None and str(h).strip() != ""
-              else f"Col_{i}"
-          )
-          for i, h in enumerate(raw_headers)
-      ])
-      data_rows = dense_rows[header_idx + 1 :]
-      df = pd.DataFrame(data_rows, columns=headers).dropna(how="all")
-
-      non_empty_cells = int(df.notna().sum().sum())
-      if non_empty_cells > best_cells:
-        best_cells = non_empty_cells
-        best_df = df
-
-    if best_df is None or best_df.empty:
-      raise ValueError("Không trích xuất được dữ liệu từ sheet XML")
-    return best_df
-
-
-def _to_bytes(file_source) -> bytes:
-  if isinstance(file_source, bytes):
-    return file_source
-  if isinstance(file_source, str):
-    if not os.path.exists(file_source):
-      raise FileNotFoundError(f"Không tìm thấy file: {file_source}")
-    with open(file_source, "rb") as f:
-      return f.read()
-  return file_source.getvalue()
-
-
-@st.cache_data(show_spinner=False)
-def read_excel_from_bytes(raw_bytes: bytes) -> pd.DataFrame:
-  try:
-    df = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
-    if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
-      return df
-  except Exception:
-    pass
-
-  try:
-    df = pd.read_excel(io.BytesIO(raw_bytes), engine="calamine")
-    if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
-      return df
-  except Exception:
-    pass
-
-  if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
-    return _read_xlsx_zip_raw(raw_bytes)
-
-  for eng in ("xlrd", "pyxlsb"):
-    try:
-      return pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
-    except Exception:
-      continue
-
-  try:
-    tables = pd.read_html(io.BytesIO(raw_bytes))
-    if tables:
-      return max(tables, key=lambda t: t.shape[0] * t.shape[1])
-  except Exception:
-    pass
-
-  for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "cp1252", "latin1"):
-    for sep in ("\t", ",", ";", "|"):
-      try:
-        df = pd.read_csv(
-            io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
-        )
-        if df.shape[1] > 1:
-          return df
-      except Exception:
-        continue
-
-  raise ValueError(
-      "Excel file format cannot be determined, you must specify an engine"
-      " manually."
-  )
-
-
-def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
-  resolved = []
-  cols = list(df_didw.columns)
-  cols_norm_map = {_norm(c): c for c in cols}
-
-  for idx, stage in enumerate(STAGES):
-    preferred_col = STAGE_COLS_DIDW[idx]
-    if preferred_col in df_didw.columns:
-      resolved.append(preferred_col)
-      continue
-
-    stage_norm = _norm(stage)
-    if f"{stage_norm}.1" in cols_norm_map:
-      resolved.append(cols_norm_map[f"{stage_norm}.1"])
-      continue
-
-    candidates = [c for c in cols if stage_norm and stage_norm in _norm(c)]
-    valid_candidates = [
-        c
-        for c in candidates
-        if not _parse_dates_series(df_didw[c]).dropna().empty
-    ]
-
-    if valid_candidates:
-      valid_candidates.sort(
-          key=lambda c: (
-              0 if ".1" in _norm(c) else (1 if "date" in _norm(c) else 2),
-              len(str(c)),
-          )
-      )
-      resolved.append(valid_candidates[0])
-    else:
-      resolved.append(None)
-
-  return resolved
-
-
-def _find_col(df: pd.DataFrame, candidates: list):
-  cols_norm = {_norm(c): c for c in df.columns}
-  for cand in candidates:
-    cn = _norm(cand)
-    if cn in cols_norm:
-      return cols_norm[cn]
-  for cand in candidates:
-    cn = _norm(cand)
-    for col_n, orig_c in cols_norm.items():
-      if cn and cn in col_n:
-        return orig_c
-  return None
-
-
-def _assign_stage_by_rule(stages_dates: list, act_date: pd.Timestamp) -> str:
-  """Gán stage theo quy tắc mốc ngày tăng dần (bỏ qua stage trống ngày; >= stage cuối giữ stage đó)."""
-  if not stages_dates or pd.isna(act_date):
-    return "Non-Relevant"
-
-  # Sắp xếp mốc ngày tăng dần; nếu trùng ngày ưu tiên stage đứng sau theo tiến trình STAGES
-  sorted_pairs = sorted(
-      stages_dates, key=lambda x: (x[1], STAGE_ORDER_MAP.get(x[0], 999))
-  )
-
-  # Nếu Activity Date nhỏ hơn mốc ngày của stage đầu tiên có dữ liệu -> Non-Relevant
-  if act_date < sorted_pairs[0][1]:
-    return "Non-Relevant"
-
-  reached = [pair for pair in sorted_pairs if pair[1] <= act_date]
-  if not reached:
-    return "Non-Relevant"
-
-  return reached[-1][0]
-
-
-def _make_bar_chart(
-    df_plot: pd.DataFrame,
-    title: str = "",
-    height: int = 480,
-    show_title: bool = False,
-):
-  fig = px.bar(
-      df_plot,
-      x="Assigned_Stage",
-      y=["Meeting", "Meal"],
-      barmode="group",
-      text_auto=True,
-      title=title if show_title else None,
-      labels={
-          "Assigned_Stage": "Project Stage",
-          "value": "Count",
-          "variable": "Activity Type",
-      },
-      color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
-  )
-  fig.update_traces(textposition="outside", cliponaxis=False)
-  fig.update_layout(
-      xaxis_title="Project Stage",
-      yaxis_title="Count",
-      legend_title="Activity Type",
-      height=height,
-      bargap=0.22,
-      bargroupgap=0.08,
-      margin=dict(l=50, r=40, t=50, b=80),
-      xaxis=dict(tickangle=-20, automargin=True),
-      yaxis=dict(automargin=True),
-  )
-  return fig
-
-
-@st.cache_data(show_spinner=False)
-def process_data(act_bytes: bytes, didw_bytes: bytes):
-  df_act = read_excel_from_bytes(act_bytes)
-  df_didw = read_excel_from_bytes(didw_bytes)
-
-  df_act.columns = _dedup_columns(df_act.columns)
-  df_didw.columns = _dedup_columns(df_didw.columns)
-
-  act_sector_col = _find_col(df_act, ["Sector", "Div", "Division"])
-  if act_sector_col:
-    s_col = _as_series(df_act[act_sector_col])
-    df_act = df_act[s_col.astype(str).str.upper().str.strip() == "LT"]
-
-  didw_sector_col = _find_col(df_didw, ["Sector", "Div", "Division"])
-  if didw_sector_col:
-    s_col_d = _as_series(df_didw[didw_sector_col])
-    df_didw = df_didw[
-        s_col_d.astype(str).str.upper().str.contains("LT", na=False)
-    ]
-
-  act_type_col = _find_col(df_act, ["Type", "Activity Type"])
-  act_date_col = _find_col(df_act, ["Date", "Activity Date"])
-
-  meeting_types = ["meeting", "meeting(on-line)", "meeting online"]
-  meal_types = ["meal"]
-  valid_types = meeting_types + meal_types
-
-  type_col = _as_series(df_act[act_type_col])
-  df_act_clean = df_act[
-      type_col.astype(str).str.lower().str.strip().isin(valid_types)
-  ].copy()
-  df_act_clean["Date"] = _parse_dates_series(df_act_clean[act_date_col])
-
-  def get_act_category(t):
-    t_str = _norm(t)
-    if t_str in meal_types:
-      return "Meal"
-    return "Meeting"
-
-  df_act_clean["Activity_Category"] = _as_series(
-      df_act_clean[act_type_col]
-  ).apply(get_act_category)
-
-  resolved_stage_cols = _resolve_stage_cols(df_didw)
-  for col in resolved_stage_cols:
-    if col and col in df_didw.columns:
-      df_didw[col] = _parse_dates_series(df_didw[col])
-
-  didw_sales_col = _find_col(df_didw, ["Sales Member", "Sales"])
-  didw_pjt_col = _find_col(df_didw, ["Project Name", "Project"])
-  didw_cust_col = _find_col(df_didw, ["Customer Name", "Customer"])
-
-  act_sales_col = _find_col(df_act_clean, ["Sales Member", "Sales"])
-  act_pjt_col = _find_col(df_act_clean, ["Project Name", "Project"])
-  act_cust_col = _find_col(df_act_clean, ["Customer", "Customer Name"])
-
-  didw_sales_pjt_dict = {}
-  didw_sales_cust_dict = {}
-
-  for _, didw_row in df_didw.iterrows():
-    sales = _norm(didw_row.get(didw_sales_col)) if didw_sales_col else ""
-    pjt = _norm_key(didw_row.get(didw_pjt_col)) if didw_pjt_col else ""
-    cust = _norm_key(didw_row.get(didw_cust_col)) if didw_cust_col else ""
-
-    stages_dates = []
-    for s_name, col in zip(STAGES, resolved_stage_cols):
-      if not col:
-        continue
-      d = didw_row.get(col)
-      if pd.notna(d):
-        stages_dates.append((s_name, pd.to_datetime(d).normalize()))
-
-    if not stages_dates:
-      continue
-
-    item = {"stages": stages_dates}
-    if sales and pjt and (sales, pjt) not in didw_sales_pjt_dict:
-      didw_sales_pjt_dict[(sales, pjt)] = item
-    if sales and cust and (sales, cust) not in didw_sales_cust_dict:
-      didw_sales_cust_dict[(sales, cust)] = item
-
-  assigned_stages = []
-  for _, act_row in df_act_clean.iterrows():
-    sales = _norm(act_row.get(act_sales_col)) if act_sales_col else ""
-    pjt = _norm_key(act_row.get(act_pjt_col)) if act_pjt_col else ""
-    cust = _norm_key(act_row.get(act_cust_col)) if act_cust_col else ""
-    act_date = act_row["Date"]
-
-    assigned_stage = "Non-Relevant"
-
-    if pd.notna(act_date):
-      matched_item = None
-      if sales and pjt:
-        matched_item = didw_sales_pjt_dict.get((sales, pjt))
-      if not matched_item and sales and cust:
-        matched_item = didw_sales_cust_dict.get((sales, cust))
-
-      if matched_item:
-        assigned_stage = _assign_stage_by_rule(
-            matched_item["stages"], act_date
-        )
-
-    assigned_stages.append(assigned_stage)
-
-  df_act_clean["Assigned_Stage"] = assigned_stages
-  return df_act_clean, df_didw
-
-
-st.sidebar.header("📁 Upload Raw Data")
-uploaded_act = st.sidebar.file_uploader(
-    "Upload Activity Detail (.xlsx)", type=["xlsx"]
-)
-uploaded_didw = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
-
-default_act = (
-    uploaded_act
-    if uploaded_act is not None
-    else "20261106_Activity Detail(Attendee included).xlsx"
-)
-default_didw = (
-    uploaded_didw if uploaded_didw is not None else "DIDW_12T (41).xlsx"
-)
-
-if isinstance(default_act, str) and not os.path.exists(default_act):
-  st.info(
-      "👆 Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
-      " ở thanh bên trái."
-  )
-  st.stop()
-
-if isinstance(default_didw, str) and not os.path.exists(default_didw):
-  st.info(
-      "👆 Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
-      " ở thanh bên trái."
-  )
-  st.stop()
-
-try:
-  act_bytes = _to_bytes(default_act)
-  didw_bytes = _to_bytes(default_didw)
-  df_processed, df_didw_raw = process_data(act_bytes, didw_bytes)
-
-  st.sidebar.markdown("---")
-  st.sidebar.header("🔍 Filters")
-
-  sales_list = ["All"] + sorted(
-      _as_series(df_processed["Sales Member"]).dropna().unique().tolist()
-  )
-  selected_sales = st.sidebar.selectbox("Sales Member", sales_list)
-
-  df_temp_region = df_processed.copy()
-  if selected_sales != "All":
-    df_temp_region = df_temp_region[
-        _as_series(df_temp_region["Sales Member"]) == selected_sales
-    ]
-  region_list = ["All"] + sorted(
-      _as_series(df_temp_region["Region"]).dropna().unique().tolist()
-  )
-  selected_region = st.sidebar.selectbox("Region", region_list)
-
-  df_temp_pjt = df_temp_region.copy()
-  if selected_region != "All":
-    df_temp_pjt = df_temp_pjt[
-        _as_series(df_temp_pjt["Region"]) == selected_region
-    ]
-  pjt_list = ["All"] + sorted(
-      _as_series(df_temp_pjt["Project Name"]).dropna().unique().tolist()
-  )
-  selected_pjt = st.sidebar.selectbox("Project Name", pjt_list)
-
-  valid_dates = _as_series(df_processed["Date"]).dropna()
-  if valid_dates.empty:
-    st.warning("Không tìm thấy cột ngày hợp lệ trong dữ liệu Activity Detail.")
-    st.stop()
-
-  min_date = valid_dates.min().date()
-  max_date = valid_dates.max().date()
-
-  st.sidebar.markdown("---")
-  st.sidebar.markdown("📅 **Period**")
-  start_date = st.sidebar.date_input("Start Date", value=min_date)
-  end_date = st.sidebar.date_input("End Date", value=max_date)
-
-  if "submitted" not in st.session_state:
-    st.session_state.submitted = False
-
-  if st.sidebar.button("✅ OK - Apply Report", type="primary"):
-    st.session_state.submitted = True
-
-  if st.session_state.submitted:
-    df_filtered = df_processed.copy()
-    if selected_sales != "All":
-      df_filtered = df_filtered[
-          _as_series(df_filtered["Sales Member"]) == selected_sales
-      ]
-    if selected_region != "All":
-      df_filtered = df_filtered[
-          _as_series(df_filtered["Region"]) == selected_region
-      ]
-    if selected_pjt != "All":
-      df_filtered = df_filtered[
-          _as_series(df_filtered["Project Name"]) == selected_pjt
-      ]
-
-    if start_date and end_date:
-      f_dates = _as_series(df_filtered["Date"]).dt.date
-      df_filtered = df_filtered[
-          (f_dates >= start_date) & (f_dates <= end_date)
-      ]
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Total Filtered Activities (LT)", len(df_filtered))
-    col2.metric(
-        "Participating Sales",
-        _as_series(df_filtered["Sales Member"]).nunique(),
-    )
-    col3.metric(
-        "Total Projects", _as_series(df_filtered["Project Name"]).nunique()
+        # Sắp xếp theo ngày tăng dần để tạo khoảng [start, end]
+        pts_sorted = sorted(pts, key=lambda x: x[1])
+        intervals = []
+        for idx, (st_name, start_d) in enumerate(pts_sorted):
+            if idx + 1 < len(pts_sorted):
+                end_d = pts_sorted[idx + 1][1]
+            else:
+                end_d = start_d
+            intervals.append((st_name, start_d, end_d))
+
+        entry = (c_key, p_key, intervals)
+        if p_key:
+            by_pjt.setdefault(p_key, []).append(entry)
+        if c_key:
+            by_cust.setdefault(c_key, []).append(entry)
+
+    return by_pjt, by_cust
+
+
+def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> tuple[str, str]:
+    act_d = row["_act_date"]
+    if pd.isna(act_d):
+        return "Non-Relevant", row.get("Project Name") or "Non-Relevant"
+
+    c_key = row["_cust_key"]
+    p_key = row["_pjt_key"]
+    candidates = []
+
+    if p_key and p_key in by_pjt:
+        # Nếu có cả Customer thì ưu tiên khớp cả Project + Customer trước
+        exact_both = [e for e in by_pjt[p_key] if not c_key or e[0] == c_key]
+        candidates = exact_both if exact_both else by_pjt[p_key]
+    elif c_key and c_key in by_cust:
+        candidates = by_cust[c_key]
+
+    for _, _, intervals in candidates:
+        for st_name, start_d, end_d in intervals:
+            if start_d <= act_d <= end_d:
+                return st_name, row.get("Project Name") or "Unassigned"
+
+    return "Non-Relevant", row.get("Project Name") or "Non-Relevant"
+
+
+# --- SIDEBAR: INPUT RAW DATA ---
+st.sidebar.header("📂 Upload Raw Data")
+act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xlsx"])
+didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
+
+if act_file and didw_file:
+    df_act_raw = read_excel_positional(act_file, sheet_index=1)
+    df_didw_raw = read_excel_positional(didw_file, sheet_index=1)
+
+    plan_cols = get_plan_stage_columns(df_didw_raw)
+    if len(plan_cols) < 9:
+        st.error(f"Không tìm thấy đủ 9 cột stage ở khối Plan trong file DIDW. Tìm thấy: {plan_cols}")
+        st.stop()
+
+    # Lọc loại hình hoạt động: Meeting + Meeting(On-line) -> Meeting; Meal -> Meal
+    type_clean = df_act_raw["Type"].astype(str).str.lower().str.replace(" ", "", regex=False).str.replace("-", "", regex=False)
+    df_act = df_act_raw[type_clean.isin(["meeting", "meeting(online)", "meal"])].copy()
+    df_act["Activity_Category"] = np.where(
+        type_clean.loc[df_act.index] == "meal", "Meal", "Meeting"
     )
 
-    st.markdown("---")
-    categories_order = STAGES + ["Non-Relevant"]
+    df_act["_act_date"] = parse_date_series(df_act["Date"])
+    df_act["_cust_key"] = df_act["Customer."].apply(norm_text) if "Customer." in df_act.columns else ""
+    df_act["_pjt_key"] = df_act["Project Name"].apply(norm_text) if "Project Name" in df_act.columns else ""
 
-    st.subheader(
-        "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
-    )
-    df_grouped_global = (
-        df_filtered.groupby(["Assigned_Stage", "Activity_Category"])
+    # Bổ sung Group / Region từ DIDW nếu file Activity chưa có Group
+    if "Group" not in df_act.columns and "Group" in df_didw_raw.columns:
+        didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
+        df_act = df_act.merge(didw_meta, on="Project Name", how="left")
+    if "Group" not in df_act.columns:
+        df_act["Group"] = "All"
+    df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
+
+    # Map Stage theo khoảng ngày của khối Plan (cột màu vàng)
+    by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
+    matched = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
+    df_act["Project Stage"] = [m[0] for m in matched]
+    df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
+
+    # Tạo cột Quarter / Period (VD: 2025-Q1, Q1...)
+    df_act["Year_Quarter"] = df_act["_act_date"].dt.to_period("Q").astype(str)
+    df_act["Quarter"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
+
+    # --- SIDEBAR: FILTERS ---
+    st.sidebar.header("🔍 Filters")
+
+    def select_filter(label: str, col: str, df_in: pd.DataFrame) -> pd.DataFrame:
+        vals = sorted([v for v in df_in[col].dropna().unique().tolist() if str(v).strip() != ""])
+        chosen = st.sidebar.multiselect(label, options=vals, default=vals)
+        if not chosen:
+            return df_in.iloc[0:0]
+        return df_in[df_in[col].isin(chosen)]
+
+    df_f = df_act.copy()
+    if "Sales Member" in df_f.columns:
+        df_f = select_filter("Sales Member", "Sales Member", df_f)
+    df_f = select_filter("Group", "Group", df_f)
+    if "Region" in df_f.columns:
+        df_f = select_filter("Region", "Region", df_f)
+    df_f = select_filter("Project Name", "Display Project Name", df_f)
+    df_f = select_filter("Period (Quarter)", "Quarter", df_f)
+
+    valid_dates = df_f["_act_date"].dropna()
+    if not valid_dates.empty:
+        min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
+        date_range = st.sidebar.date_input("Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
+        if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
+            d_from, d_to = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
+            df_f = df_f[(df_f["_act_date"] >= d_from) & (df_f["_act_date"] <= d_to)]
+
+    # --- KPI SUMMARY ---
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Meetings", int((df_f["Activity_Category"] == "Meeting").sum()))
+    c2.metric("Total Meals", int((df_f["Activity_Category"] == "Meal").sum()))
+    c3.metric("Matched 9 Stages", int((df_f["Project Stage"] != "Non-Relevant").sum()))
+    c4.metric("Non-Relevant", int((df_f["Project Stage"] == "Non-Relevant").sum()))
+
+    # --- CHART: 9 STAGES + NON-RELEVANT ---
+    st.subheader("📈 Meeting & Meal Frequency by Project Stage")
+    grp = (
+        df_f.groupby(["Project Stage", "Activity_Category"])
         .size()
-        .unstack(fill_value=0)
+        .reset_index(name="Count")
     )
-    for col_name in ["Meeting", "Meal"]:
-      if col_name not in df_grouped_global.columns:
-        df_grouped_global[col_name] = 0
-    df_grouped_global = df_grouped_global[["Meeting", "Meal"]].reindex(
-        categories_order, fill_value=0
+    full_idx = pd.MultiIndex.from_product([ALL_STAGES, ["Meeting", "Meal"]], names=["Project Stage", "Activity_Category"])
+    chart_df = grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
+
+    fig = px.bar(
+        chart_df,
+        x="Project Stage",
+        y="Count",
+        color="Activity_Category",
+        barmode="group",
+        text="Count",
+        category_orders={"Project Stage": ALL_STAGES},
+        color_discrete_map={"Meeting": "#4C78A8", "Meal": "#E45756"},
     )
-    df_global_plot = df_grouped_global.reset_index()
+    fig.update_traces(textposition="outside")
+    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Count", height=480)
+    st.plotly_chart(fig, use_container_width=True)
 
-    fig_global = _make_bar_chart(df_global_plot, height=500)
-    st.plotly_chart(fig_global, use_container_width=True, key="global_chart")
+    # --- BẢNG TỔNG HỢP THEO SALES & STAGE ---
+    st.subheader("📋 Tần suất theo Sales Member & Project Stage")
+    pivot_sales = pd.pivot_table(
+        df_f[df_f["Activity_Category"] == "Meeting"],
+        values="Type",
+        index="Sales Member",
+        columns="Project Stage",
+        aggfunc="count",
+        fill_value=0,
+    ).reindex(columns=ALL_STAGES, fill_value=0)
+    pivot_sales["Total Meetings"] = pivot_sales.sum(axis=1)
+    st.dataframe(pivot_sales, use_container_width=True)
 
-    st.markdown("---")
-    st.subheader("🌍 Breakdown by Region (LT)")
-    regions = sorted(
-        _as_series(df_filtered["Region"]).dropna().unique().tolist()
-    )
-    region_data_dict = {}
-    if regions:
-      for reg in regions:
-        st.markdown(f"#### Region: {reg}")
-        df_reg = df_filtered[_as_series(df_filtered["Region"]) == reg]
-        df_reg_grouped = (
-            df_reg.groupby(["Assigned_Stage", "Activity_Category"])
-            .size()
-            .unstack(fill_value=0)
+    # --- EXPORT EXCEL ---
+    out_buf = io.BytesIO()
+    with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+        chart_df.pivot(index="Project Stage", columns="Activity_Category", values="Count").reindex(ALL_STAGES).to_excel(
+            writer, sheet_name="Summary_Stages"
         )
-        for col_name in ["Meeting", "Meal"]:
-          if col_name not in df_reg_grouped.columns:
-            df_reg_grouped[col_name] = 0
-        df_reg_grouped = df_reg_grouped[["Meeting", "Meal"]].reindex(
-            categories_order, fill_value=0
-        )
-        df_reg_plot = df_reg_grouped.reset_index()
-        region_data_dict[reg] = df_reg_plot
-
-        fig_reg = _make_bar_chart(df_reg_plot, height=420)
-        st.plotly_chart(
-            fig_reg, use_container_width=True, key=f"reg_chart_{reg}"
-        )
-        st.markdown("<br>", unsafe_allow_html=True)
-    else:
-      st.info("No region data available.")
-
-    st.markdown("---")
-    st.subheader("👤 Breakdown by Sales Member (LT)")
-    sales_members = sorted(
-        _as_series(df_filtered["Sales Member"]).dropna().unique().tolist()
-    )
-    sales_data_dict = {}
-    if sales_members:
-      for sales_m in sales_members:
-        st.markdown(f"#### Sales Member: {sales_m}")
-        df_s = df_filtered[_as_series(df_filtered["Sales Member"]) == sales_m]
-        df_s_grouped = (
-            df_s.groupby(["Assigned_Stage", "Activity_Category"])
-            .size()
-            .unstack(fill_value=0)
-        )
-        for col_name in ["Meeting", "Meal"]:
-          if col_name not in df_s_grouped.columns:
-            df_s_grouped[col_name] = 0
-        df_s_grouped = df_s_grouped[["Meeting", "Meal"]].reindex(
-            categories_order, fill_value=0
-        )
-        df_s_plot = df_s_grouped.reset_index()
-        sales_data_dict[sales_m] = df_s_plot
-
-        fig_s = _make_bar_chart(df_s_plot, height=390)
-        st.plotly_chart(
-            fig_s, use_container_width=True, key=f"sales_chart_{sales_m}"
-        )
-        st.markdown("<br>", unsafe_allow_html=True)
-    else:
-      st.info("No sales member data available.")
-
-    st.markdown("---")
-    st.subheader("📋 Detailed Data Table")
-    st.dataframe(df_filtered, use_container_width=True, height=420)
-
-    wb = openpyxl.Workbook()
-
-    ws_global = wb.active
-    ws_global.title = "Global Summary"
-    for r in dataframe_to_rows(df_global_plot, index=False, header=True):
-      ws_global.append(r)
-
-    chart_global = BarChart()
-    chart_global.type = "col"
-    chart_global.style = 10
-    chart_global.title = "Global Overview: Meeting & Meal by Stage"
-    chart_global.y_axis.title = "Count"
-    chart_global.x_axis.title = "Project Stage"
-    chart_global.dataLabels = openpyxl.chart.label.DataLabelList()
-    chart_global.dataLabels.showVal = True
-    chart_global.dataLabels.showCatName = False
-    chart_global.dataLabels.showSerName = False
-
-    data_ref_g = Reference(
-        ws_global,
-        min_col=2,
-        min_row=1,
-        max_row=len(df_global_plot) + 1,
-        max_col=3,
-    )
-    cats_ref_g = Reference(
-        ws_global, min_col=1, min_row=2, max_row=len(df_global_plot) + 1
-    )
-    chart_global.add_data(data_ref_g, titles_from_data=True)
-    chart_global.set_categories(cats_ref_g)
-    chart_global.height = 16
-    chart_global.width = 30
-    ws_global.add_chart(chart_global, "F2")
-
-    if region_data_dict:
-      ws_region = wb.create_sheet(title="Region Breakdown")
-      curr_row = 1
-      for reg, df_r_plot in region_data_dict.items():
-        ws_region.cell(row=curr_row, column=1, value=f"Region: {reg}")
-        curr_row += 1
-        table_start_row = curr_row
-        for r in dataframe_to_rows(df_r_plot, index=False, header=True):
-          ws_region.append(r)
-          curr_row += 1
-        table_end_row = curr_row - 1
-
-        chart_r = BarChart()
-        chart_r.type = "col"
-        chart_r.style = 10
-        chart_r.title = f"Region: {reg}"
-        chart_r.y_axis.title = "Count"
-        chart_r.x_axis.title = "Project Stage"
-        chart_r.dataLabels = openpyxl.chart.label.DataLabelList()
-        chart_r.dataLabels.showVal = True
-        chart_r.dataLabels.showCatName = False
-        chart_r.dataLabels.showSerName = False
-
-        data_ref_r = Reference(
-            ws_region,
-            min_col=2,
-            min_row=table_start_row,
-            max_row=table_end_row,
-            max_col=3,
-        )
-        cats_ref_r = Reference(
-            ws_region,
-            min_col=1,
-            min_row=table_start_row + 1,
-            max_row=table_end_row,
-        )
-        chart_r.add_data(data_ref_r, titles_from_data=True)
-        chart_r.set_categories(cats_ref_r)
-        chart_r.height = 14
-        chart_r.width = 26
-        ws_region.add_chart(chart_r, f"F{table_start_row}")
-        curr_row = table_start_row + 28
-
-    if sales_data_dict:
-      ws_sales = wb.create_sheet(title="Sales Breakdown")
-      curr_row_s = 1
-      for sales_m, df_s_plot in sales_data_dict.items():
-        ws_sales.cell(row=curr_row_s, column=1, value=f"Sales Member: {sales_m}")
-        curr_row_s += 1
-        table_start_s = curr_row_s
-        for r in dataframe_to_rows(df_s_plot, index=False, header=True):
-          ws_sales.append(r)
-          curr_row_s += 1
-        table_end_s = curr_row_s - 1
-
-        chart_s = BarChart()
-        chart_s.type = "col"
-        chart_s.style = 10
-        chart_s.title = f"Sales: {sales_m}"
-        chart_s.y_axis.title = "Count"
-        chart_s.x_axis.title = "Project Stage"
-        chart_s.dataLabels = openpyxl.chart.label.DataLabelList()
-        chart_s.dataLabels.showVal = True
-        chart_s.dataLabels.showCatName = False
-        chart_s.dataLabels.showSerName = False
-
-        data_ref_s = Reference(
-            ws_sales,
-            min_col=2,
-            min_row=table_start_s,
-            max_row=table_end_s,
-            max_col=3,
-        )
-        cats_ref_s = Reference(
-            ws_sales,
-            min_col=1,
-            min_row=table_start_s + 1,
-            max_row=table_end_s,
-        )
-        chart_s.add_data(data_ref_s, titles_from_data=True)
-        chart_s.set_categories(cats_ref_s)
-        chart_s.height = 14
-        chart_s.width = 26
-        ws_sales.add_chart(chart_s, f"F{table_start_s}")
-        curr_row_s = table_start_s + 28
-
-    ws_details = wb.create_sheet(title="Filtered Details")
-    df_details_export = df_filtered.copy()
-    if "Date" in df_details_export.columns:
-      df_details_export["Date"] = _as_series(df_details_export["Date"]).astype(
-          str
-      )
-    for r in dataframe_to_rows(df_details_export, index=False, header=True):
-      ws_details.append(r)
-
-    ws_raw = wb.create_sheet(title="Original Raw Data")
-    df_raw_export = read_excel_from_bytes(act_bytes)
-    if "Date" in df_raw_export.columns:
-      df_raw_export["Date"] = _as_series(df_raw_export["Date"]).astype(str)
-    for r in dataframe_to_rows(df_raw_export, index=False, header=True):
-      ws_raw.append(r)
-
-    output = io.BytesIO()
-    wb.save(output)
-    excel_data = output.getvalue()
+        pivot_sales.to_excel(writer, sheet_name="Meetings_By_Sales")
+        export_cols = [c for c in df_f.columns if not c.startswith("_")]
+        df_f[export_cols].to_excel(writer, sheet_name="Detail_Data", index=False)
 
     st.download_button(
-        label="📥 Download Complete Report (.xlsx)",
-        data=excel_data,
-        file_name="Meeting_Meal_Full_Charts_Report.xlsx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        ),
+        label="📥 Download Báo Cáo Excel (.xlsx)",
+        data=out_buf.getvalue(),
+        file_name="Meeting_Stage_Report.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-  else:
-    st.info(
-        "👆 Vui lòng upload file raw data, tùy chỉnh các bộ lọc và bấm nút **✅"
-        " OK - Apply Report** để hiển thị toàn bộ báo cáo."
-    )
-
-except Exception as e:
-  st.warning(
-      "⚠️ Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
-      f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
-  )
+else:
+    st.info("👈 Vui lòng upload đủ 2 file **Activity Detail (.xlsx)** và **DIDW (.xlsx)** ở thanh bên trái.")
