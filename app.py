@@ -54,7 +54,6 @@ def _get_bytes_and_name(file_input):
 
 
 def _read_spreadsheet_xml(raw_bytes):
-  """Đọc file Excel XML / SpreadsheetML xuất từ hệ thống."""
   root = ET.fromstring(raw_bytes)
   ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
   rows = []
@@ -78,25 +77,21 @@ def _read_spreadsheet_xml(raw_bytes):
 
 @st.cache_data
 def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
-  # 1. Chuẩn .xlsx (OpenXML)
   try:
     return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
   except Exception:
     pass
 
-  # 2. Định dạng .xls cũ (Excel 97-2003)
   try:
     return pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd")
   except Exception:
     pass
 
-  # 3. SpreadsheetML (.xml đặt tên .xlsx)
   try:
     return _read_spreadsheet_xml(raw_bytes)
   except Exception:
     pass
 
-  # 4. Bảng HTML xuất từ hệ thống web/ERP
   try:
     tables = pd.read_html(io.BytesIO(raw_bytes))
     if tables:
@@ -104,7 +99,6 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   except Exception:
     pass
 
-  # 5. CSV / TSV / Text phân tách
   for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1", "utf-16"):
     for sep in ("\t", ",", ";", "|"):
       try:
@@ -122,13 +116,10 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   )
 
 
-def load_file(file_input) -> pd.DataFrame:
-  raw_bytes, file_name = _get_bytes_and_name(file_input)
-  return read_flexible_from_bytes(raw_bytes, file_name)
-
-
 @st.cache_data
-def process_data(act_bytes: bytes, act_name: str, didw_bytes: bytes, didw_name: str):
+def process_data(
+    act_bytes: bytes, act_name: str, didw_bytes: bytes, didw_name: str
+):
   df_act_raw = read_flexible_from_bytes(act_bytes, act_name)
   df_didw = read_flexible_from_bytes(didw_bytes, didw_name)
 
@@ -237,15 +228,18 @@ if show_debug and uploaded_act is not None:
   st.sidebar.code(str(preview_bytes))
   st.sidebar.code(preview_bytes.decode("utf-8", errors="replace"))
 
-# Chỉ dùng file mặc định nếu tồn tại sẵn trong repo (ví dụ chạy local)
 fallback_act = "20261106_Activity Detail(Attendee included).xlsx"
 fallback_didw = "DIDW_12T (41).xlsx"
 
 act_input = (
-    uploaded_act if uploaded_act is not None else (fallback_act if os.path.exists(fallback_act) else None)
+    uploaded_act
+    if uploaded_act is not None
+    else (fallback_act if os.path.exists(fallback_act) else None)
 )
 didw_input = (
-    uploaded_didw if uploaded_didw is not None else (fallback_didw if os.path.exists(fallback_didw) else None)
+    uploaded_didw
+    if uploaded_didw is not None
+    else (fallback_didw if os.path.exists(fallback_didw) else None)
 )
 
 if act_input is None or didw_input is None:
@@ -331,7 +325,6 @@ try:
     st.markdown("---")
     categories_order = STAGES + ["Non-Relevant"]
 
-    # 1. Global Overview
     st.subheader(
         "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
     )
@@ -349,4 +342,14 @@ try:
     df_global_plot = df_grouped_global.reset_index()
 
     fig_global = px.bar(
-        df_global_plot
+        df_global_plot,
+        x="Assigned_Stage",
+        y=["Meeting", "Meal"],
+        barmode="group",
+        text_auto=True,
+        labels={
+            "Assigned_Stage": "Project Stage",
+            "value": "Count",
+            "variable": "Activity Type",
+        },
+        color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF55
