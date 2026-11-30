@@ -6,9 +6,9 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="Meeting Analysis App", layout="wide")
-st.title("📊 Meeting Analysis App")
-st.caption("Báo cáo tần suất Meeting & Meal của từng Sales qua 9 giai đoạn dự án (khối Plan) và Non-Relevant")
+st.set_page_config(page_title="Meeting Analysis App (LT)", layout="wide")
+st.title("📊 Meeting Analysis App (LT)")
+st.caption("Báo cáo tần suất Meeting & Meal theo 9 giai đoạn dự án (khối Plan) và Non-Relevant — Tổng quan LT, theo Region & theo Sales")
 
 STAGES_9 = [
     "Chance",
@@ -192,7 +192,7 @@ def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
     return grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
 
 
-def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 440):
+def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 380):
     fig = px.bar(
         chart_df,
         x="Project Stage",
@@ -205,11 +205,18 @@ def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 440):
         title=title,
     )
     fig.update_traces(textposition="outside")
-    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Count", height=height)
+    fig.update_layout(xaxis_title="Project Stage", yaxis_title="Count", height=height, margin=dict(t=45, b=20))
     return fig
 
 
-# --- SIDEBAR: INPUT RAW DATA & FILTERS ---
+def safe_selectbox(label: str, options_without_all: list[str], key: str) -> str:
+    opts = ["All"] + sorted(options_without_all)
+    current = st.session_state.get(key, "All")
+    idx = opts.index(current) if current in opts else 0
+    return st.selectbox(label, opts, index=idx, key=key)
+
+
+# --- SIDEBAR: INPUT RAW DATA ---
 st.sidebar.header("📂 Input Raw Data")
 act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xlsx"])
 didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
@@ -253,40 +260,39 @@ if act_file and didw_file:
     by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
     df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
 
-    # Bộ lọc dạng dropdown gọn gàng như ảnh gốc
+    # --- SIDEBAR: CASCADING FILTERS ---
     st.sidebar.header("🔍 Filters")
 
-    def dropdown_filter(label: str, col: str, df_in: pd.DataFrame) -> pd.DataFrame:
-        opts = ["All"] + sorted([v for v in df_in[col].dropna().unique().tolist() if str(v).strip() != ""])
-        chosen = st.sidebar.selectbox(label, options=opts, index=0)
-        if chosen == "All":
-            return df_in
-        return df_in[df_in[col] == chosen]
+    # 1. Sales Member trước để lọc động Region & Project Name tương ứng
+    all_sales = [v for v in df_act["Sales Member"].dropna().unique() if str(v).strip() != ""]
+    sel_sales = safe_selectbox("Sales Member", all_sales, key="flt_sales")
 
-    with st.sidebar.form("filter_form"):
-        sales_opts = ["All"] + sorted(df_act["Sales Member"].unique().tolist())
-        sel_sales = st.selectbox("Sales Member", sales_opts, index=0)
+    scope_by_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
 
-        group_opts = ["All"] + sorted(df_act["Group"].unique().tolist())
-        sel_group = st.selectbox("Group", group_opts, index=0)
+    all_groups = [v for v in scope_by_sales["Group"].dropna().unique() if str(v).strip() != ""]
+    sel_group = safe_selectbox("Group", all_groups, key="flt_group")
 
-        region_opts = ["All"] + sorted(df_act["Region"].unique().tolist())
-        sel_region = st.selectbox("Region", region_opts, index=0)
+    scope_by_sales_group = scope_by_sales if sel_group == "All" else scope_by_sales[scope_by_sales["Group"] == sel_group]
 
-        pjt_opts = ["All"] + sorted(df_act["Display Project Name"].unique().tolist())
-        sel_pjt = st.selectbox("Project Name", pjt_opts, index=0)
+    # Region chỉ hiện vùng tương ứng với Sales (và Group) đã chọn
+    valid_regions = [v for v in scope_by_sales_group["Region"].dropna().unique() if str(v).strip() != ""]
+    sel_region = safe_selectbox("Region", valid_regions, key="flt_region")
 
-        period_opts = ["All", "Q1", "Q2", "Q3", "Q4"]
-        sel_period = st.selectbox("Period", period_opts, index=0)
+    scope_by_region = scope_by_sales_group if sel_region == "All" else scope_by_sales_group[scope_by_sales_group["Region"] == sel_region]
 
-        valid_d = df_act["_act_date"].dropna()
-        d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
-        d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
-        sel_start = st.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max)
-        sel_end = st.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max)
+    # Project Name chỉ hiện project tương ứng với Sales / Group / Region đã chọn
+    valid_projects = [v for v in scope_by_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
+    sel_pjt = safe_selectbox("Project Name", valid_projects, key="flt_pjt")
 
-        apply_btn = st.form_submit_button("✅ OK - Apply Report")
+    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="flt_period")
 
+    valid_d = df_act["_act_date"].dropna()
+    d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
+    d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
+    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="flt_start")
+    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="flt_end")
+
+    # Áp dụng bộ lọc trực tiếp (cập nhật ngay khi đổi filter)
     df_f = df_act.copy()
     if sel_sales != "All":
         df_f = df_f[df_f["Sales Member"] == sel_sales]
@@ -303,51 +309,46 @@ if act_file and didw_file:
         | ((df_f["_act_date"] >= pd.to_datetime(sel_start)) & (df_f["_act_date"] <= pd.to_datetime(sel_end)))
     ]
 
-    # --- 1. BIỂU ĐỒ TỔNG QUAN THEO STAGE ---
-    st.subheader("📈 Tần suất Meeting & Meal theo Stage")
+    # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
+    st.markdown("---")
+    st.header("🌐 1. Tổng quan cả LT (Global Overview)")
     overview_df = make_stage_chart_df(df_f)
     st.plotly_chart(
-        plot_stage_bar(overview_df, "Global Overview: Meeting & Meal Frequency by Project Stage", height=440),
+        plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=420),
         use_container_width=True,
     )
 
-    # --- 2. BIỂU ĐỒ TẦN SUẤT THEO TỪNG SALES ---
-    st.subheader("👤 Tần suất Meeting & Meal theo từng Sales Member")
-    sales_list = sorted(df_f["Sales Member"].unique().tolist())
-    if sales_list:
-        view_mode = st.radio(
-            "Chế độ hiển thị theo Sales",
-            ["Xem từng Sales (chi tiết 9 Stage + Non-Relevant)", "So sánh tất cả Sales (Stacked / Grouped theo Stage)"],
-            horizontal=True,
-        )
-        if view_mode.startswith("Xem từng Sales"):
-            chosen_one_sales = st.selectbox("Chọn Sales Member để xem biểu đồ", sales_list, index=0)
-            df_one_sales = df_f[df_f["Sales Member"] == chosen_one_sales]
-            one_sales_df = make_stage_chart_df(df_one_sales)
+    # --- SECTION 2: BREAKDOWN BY REGION (THEO TỪNG VÙNG) ---
+    st.markdown("---")
+    st.header("🌍 2. Tần suất theo từng Region")
+    regions_to_show = sorted([r for r in df_f["Region"].dropna().unique() if str(r).strip() != ""])
+    if not regions_to_show:
+        st.info("Không có dữ liệu Region theo bộ lọc hiện tại.")
+    else:
+        for reg in regions_to_show:
+            df_reg = df_f[df_f["Region"] == reg]
             st.plotly_chart(
-                plot_stage_bar(one_sales_df, f"Sales: {chosen_one_sales} — Meeting & Meal by Stage", height=420),
+                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=360),
                 use_container_width=True,
             )
-        else:
-            multi_sales_df = (
-                df_f.groupby(["Sales Member", "Project Stage", "Activity_Category"])
-                .size()
-                .reset_index(name="Count")
-            )
-            fig_sales = px.bar(
-                multi_sales_df,
-                x="Project Stage",
-                y="Count",
-                color="Sales Member",
-                facet_col="Activity_Category",
-                category_orders={"Project Stage": ALL_STAGES},
-                title="Tần suất theo từng Sales Member qua từng Stage",
-                height=480,
-            )
-            st.plotly_chart(fig_sales, use_container_width=True)
 
-    # --- 3. BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
-    st.subheader("📋 Bảng tổng hợp theo Sales Member")
+    # --- SECTION 3: BREAKDOWN BY SALES MEMBER (THEO TỪNG SALES) ---
+    st.markdown("---")
+    st.header("👤 3. Tần suất theo từng Sales Member")
+    sales_to_show = sorted([s for s in df_f["Sales Member"].dropna().unique() if str(s).strip() != ""])
+    if not sales_to_show:
+        st.info("Không có dữ liệu Sales Member theo bộ lọc hiện tại.")
+    else:
+        for sls in sales_to_show:
+            df_sls = df_f[df_f["Sales Member"] == sls]
+            st.plotly_chart(
+                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=360),
+                use_container_width=True,
+            )
+
+    # --- BẢNG TỔNG HỢP & DOWNLOAD EXCEL ---
+    st.markdown("---")
+    st.subheader("📋 Bảng tổng hợp Meeting theo Sales Member & Download Excel")
     pivot_sales = pd.pivot_table(
         df_f[df_f["Activity_Category"] == "Meeting"],
         values="Type",
@@ -371,7 +372,7 @@ if act_file and didw_file:
     st.download_button(
         label="📥 Download Báo Cáo Excel (.xlsx)",
         data=out_buf.getvalue(),
-        file_name="Meeting_Stage_Report.xlsx",
+        file_name="Meeting_Stage_Report_LT.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
