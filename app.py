@@ -24,8 +24,8 @@ STAGES_9 = [
 ALL_STAGES = STAGES_9 + ["Non-Relevant"]
 
 
-def read_excel_positional(uploaded_file, sheet_index: int = 1) -> pd.DataFrame:
-    raw_bytes = uploaded_file.getvalue()
+@st.cache_data(show_spinner="Đang đọc dữ liệu Excel...")
+def read_excel_positional_cached(raw_bytes: bytes, sheet_index: int = 1) -> pd.DataFrame:
     ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as z:
         shared_strings = []
@@ -114,73 +114,119 @@ def norm_text(val) -> str:
     return " ".join(str(val).strip().upper().split())
 
 
-def get_plan_stage_columns(df_didw: pd.DataFrame) -> list[str]:
-    cols = []
-    for st in STAGES_9:
-        if st in df_didw.columns:
-            cols.append(st)
-        elif f"{st}_1" in df_didw.columns:
-            cols.append(f"{st}_1")
-    return cols
+@st.cache_data(show_spinner="Đang khớp dữ liệu 9 giai đoạn dự án...")
+def process_datasets(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFrame:
+    df_act_raw = read_excel_positional_cached(act_bytes, sheet_index=1)
+    df_didw_raw = read_excel_positional_cached(didw_bytes, sheet_index=1)
 
+    plan_cols = []
+    for st_name in STAGES_9:
+        if st_name in df_didw_raw.columns:
+            plan_cols.append(st_name)
+        elif f"{st_name}_1" in df_didw_raw.columns:
+            plan_cols.append(f"{st_name}_1")
 
-def build_project_intervals(df_didw: pd.DataFrame, plan_cols: list[str]):
-    didw = df_didw.copy()
-    didw["_cust_key"] = didw["Customer Name"].apply(norm_text) if "Customer Name" in didw.columns else ""
-    didw["_pjt_key"] = didw["Project Name"].apply(norm_text) if "Project Name" in didw.columns else ""
+    if len(plan_cols) < 9:
+        raise ValueError(f"Không tìm thấy đủ 9 cột stage khối Plan trong DIDW. Tìm thấy: {plan_cols}")
 
-    stage_dt_cols = []
-    for st, col_name in zip(STAGES_9, plan_cols):
-        dt_col = f"_dt_{st}"
-        didw[dt_col] = parse_date_series(didw[col_name])
-        stage_dt_cols.append((st, dt_col))
+    type_clean = (
+        df_act_raw["Type"]
+        .astype(str)
+        .str.lower()
+        .str.replace(" ", "", regex=False)
+        .str.replace("-", "", regex=False)
+    )
+    df_act = df_act_raw[type_clean.isin(["meeting", "meeting(online)", "meal"])].copy()
+    df_act["Activity_Category"] = np.where(
+        type_clean.loc[df_act.index] == "meal", "Meal", "Meeting"
+    )
+
+    df_act["_act_date"] = parse_date_series(df_act["Date"])
+    cust_s = df_act["Customer."] if "Customer." in df_act.columns else pd.Series("", index=df_act.index)
+    pjt_s = df_act["Project Name"] if "Project Name" in df_act.columns else pd.Series("", index=df_act.index)
+    cust_keys = cust_s.apply(norm_text).tolist()
+    pjt_keys = pjt_s.apply(norm_text).tolist()
+    act_dates = df_act["_act_date"].tolist()
+
+    if "Group" not in df_act.columns and "Group" in df_didw_raw.columns:
+        didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
+        df_act = df_act.merge(didw_meta, on="Project Name", how="left")
+    if "Group" not in df_act.columns:
+        df_act["Group"] = "All"
+
+    df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
+    df_act["Sales Member"] = (
+        df_act["Sales Member"] if "Sales Member" in df_act.columns else pd.Series("Unassigned", index=df_act.index)
+    ).fillna("Unassigned").astype(str)
+    df_act["Region"] = (
+        df_act["Region"] if "Region" in df_act.columns else pd.Series("Unassigned", index=df_act.index)
+    ).fillna("Unassigned").astype(str)
+    df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
+    df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
+
+    # Xây dựng interval theo dự án & khách hàng
+    didw_cust_keys = (
+        df_didw_raw["Customer Name"].apply(norm_text).tolist()
+        if "Customer Name" in df_didw_raw.columns
+        else [""] * len(df_didw_raw)
+    )
+    didw_pjt_keys = (
+        df_didw_raw["Project Name"].apply(norm_text).tolist()
+        if "Project Name" in df_didw_raw.columns
+        else [""] * len(df_didw_raw)
+    )
+    stage_dt_lists = [parse_date_series(df_didw_raw[col]).tolist() for col in plan_cols]
 
     by_pjt = {}
     by_cust = {}
-
-    for _, row in didw.iterrows():
-        p_key = row["_pjt_key"]
-        c_key = row["_cust_key"]
-        pts = [(st, row[dt_col]) for st, dt_col in stage_dt_cols if pd.notna(row[dt_col])]
+    n_didw = len(df_didw_raw)
+    for i in range(n_didw):
+        pts = []
+        for s_idx, st_name in enumerate(STAGES_9):
+            d_val = stage_dt_lists[s_idx][i]
+            if pd.notna(d_val):
+                pts.append((st_name, d_val))
         if not pts:
             continue
-
-        pts_sorted = sorted(pts, key=lambda x: x[1])
+        pts.sort(key=lambda x: x[1])
         intervals = []
-        for idx, (st_name, start_d) in enumerate(pts_sorted):
-            end_d = pts_sorted[idx + 1][1] if idx + 1 < len(pts_sorted) else start_d
+        for j, (st_name, start_d) in enumerate(pts):
+            end_d = pts[j + 1][1] if j + 1 < len(pts) else start_d
             intervals.append((st_name, start_d, end_d))
+        ck = didw_cust_keys[i]
+        pk = didw_pjt_keys[i]
+        entry = (ck, intervals)
+        if pk:
+            by_pjt.setdefault(pk, []).append(entry)
+        if ck:
+            by_cust.setdefault(ck, []).append(entry)
 
-        entry = (c_key, p_key, intervals)
-        if p_key:
-            by_pjt.setdefault(p_key, []).append(entry)
-        if c_key:
-            by_cust.setdefault(c_key, []).append(entry)
+    matched_stages = []
+    for act_d, ck, pk in zip(act_dates, cust_keys, pjt_keys):
+        if pd.isna(act_d):
+            matched_stages.append("Non-Relevant")
+            continue
+        candidates = None
+        if pk and pk in by_pjt:
+            pjt_entries = by_pjt[pk]
+            exact_both = [iv for c_d, iv in pjt_entries if not ck or c_d == ck]
+            candidates = exact_both if exact_both else [iv for _, iv in pjt_entries]
+        elif ck and ck in by_cust:
+            candidates = [iv for _, iv in by_cust[ck]]
 
-    return by_pjt, by_cust
+        found = "Non-Relevant"
+        if candidates:
+            for intervals in candidates:
+                for st_name, start_d, end_d in intervals:
+                    if start_d <= act_d <= end_d:
+                        found = st_name
+                        break
+                if found != "Non-Relevant":
+                    break
+        matched_stages.append(found)
 
-
-def match_activity_stage(row, by_pjt: dict, by_cust: dict) -> str:
-    act_d = row["_act_date"]
-    if pd.isna(act_d):
-        return "Non-Relevant"
-
-    c_key = row["_cust_key"]
-    p_key = row["_pjt_key"]
-    candidates = []
-
-    if p_key and p_key in by_pjt:
-        exact_both = [e for e in by_pjt[p_key] if not c_key or e[0] == c_key]
-        candidates = exact_both if exact_both else by_pjt[p_key]
-    elif c_key and c_key in by_cust:
-        candidates = by_cust[c_key]
-
-    for _, _, intervals in candidates:
-        for st_name, start_d, end_d in intervals:
-            if start_d <= act_d <= end_d:
-                return st_name
-
-    return "Non-Relevant"
+    df_act["Project Stage"] = matched_stages
+    return df_act
 
 
 def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
@@ -192,7 +238,7 @@ def make_stage_chart_df(df_sub: pd.DataFrame) -> pd.DataFrame:
     return grp.set_index(["Project Stage", "Activity_Category"]).reindex(full_idx, fill_value=0).reset_index()
 
 
-def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 380):
+def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 360):
     fig = px.bar(
         chart_df,
         x="Project Stage",
@@ -209,11 +255,11 @@ def plot_stage_bar(chart_df: pd.DataFrame, title: str, height: int = 380):
     return fig
 
 
-def safe_selectbox(label: str, options_without_all: list[str], key: str) -> str:
+def sidebar_cascading_select(label: str, options_without_all: list[str], key: str) -> str:
     opts = ["All"] + sorted(options_without_all)
     current = st.session_state.get(key, "All")
     idx = opts.index(current) if current in opts else 0
-    return st.selectbox(label, opts, index=idx, key=key)
+    return st.sidebar.selectbox(label, opts, index=idx, key=key)
 
 
 # --- SIDEBAR: INPUT RAW DATA ---
@@ -222,91 +268,73 @@ act_file = st.sidebar.file_uploader("Upload Activity Detail (.xlsx)", type=["xls
 didw_file = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
 
 if act_file and didw_file:
-    df_act_raw = read_excel_positional(act_file, sheet_index=1)
-    df_didw_raw = read_excel_positional(didw_file, sheet_index=1)
-
-    plan_cols = get_plan_stage_columns(df_didw_raw)
-    if len(plan_cols) < 9:
-        st.error(f"Không tìm thấy đủ 9 cột stage khối Plan trong DIDW. Tìm thấy: {plan_cols}")
+    try:
+        df_act = process_datasets(act_file.getvalue(), didw_file.getvalue())
+    except Exception as exc:
+        st.error(f"Lỗi xử lý dữ liệu: {exc}")
         st.stop()
 
-    type_clean = (
-        df_act_raw["Type"]
-        .astype(str)
-        .str.lower()
-        .str.replace(" ", "", regex=False)
-        .str.replace("-", "", regex=False)
-    )
-    df_act = df_act_raw[type_clean.isin(["meeting", "meeting(online)", "meal"])].copy()
-    df_act["Activity_Category"] = np.where(
-        type_clean.loc[df_act.index] == "meal", "Meal", "Meeting"
-    )
-
-    df_act["_act_date"] = parse_date_series(df_act["Date"])
-    df_act["_cust_key"] = df_act["Customer."].apply(norm_text) if "Customer." in df_act.columns else ""
-    df_act["_pjt_key"] = df_act["Project Name"].apply(norm_text) if "Project Name" in df_act.columns else ""
-
-    if "Group" not in df_act.columns and "Group" in df_didw_raw.columns:
-        didw_meta = df_didw_raw[["Project Name", "Group"]].drop_duplicates(subset=["Project Name"])
-        df_act = df_act.merge(didw_meta, on="Project Name", how="left")
-    if "Group" not in df_act.columns:
-        df_act["Group"] = "All"
-    df_act["Group"] = df_act["Group"].fillna("Unassigned").astype(str)
-    df_act["Sales Member"] = df_act.get("Sales Member", pd.Series("Unassigned", index=df_act.index)).fillna("Unassigned").astype(str)
-    df_act["Region"] = df_act.get("Region", pd.Series("Unassigned", index=df_act.index)).fillna("Unassigned").astype(str)
-    df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
-    df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
-
-    by_pjt, by_cust = build_project_intervals(df_didw_raw, plan_cols)
-    df_act["Project Stage"] = df_act.apply(lambda r: match_activity_stage(r, by_pjt, by_cust), axis=1)
-
-    # --- SIDEBAR: CASCADING FILTERS ---
+    # --- SIDEBAR: CASCADING FILTERS + OK BUTTON ---
+    st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filters")
 
-    # 1. Sales Member trước để lọc động Region & Project Name tương ứng
-    all_sales = [v for v in df_act["Sales Member"].dropna().unique() if str(v).strip() != ""]
-    sel_sales = safe_selectbox("Sales Member", all_sales, key="flt_sales")
+    all_sales = [v for v in df_act["Sales Member"].unique() if str(v).strip() != ""]
+    sel_sales = sidebar_cascading_select("Sales Member", all_sales, key="sb_sales")
 
-    scope_by_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
+    scope_sales = df_act if sel_sales == "All" else df_act[df_act["Sales Member"] == sel_sales]
+    all_groups = [v for v in scope_sales["Group"].unique() if str(v).strip() != ""]
+    sel_group = sidebar_cascading_select("Group", all_groups, key="sb_group")
 
-    all_groups = [v for v in scope_by_sales["Group"].dropna().unique() if str(v).strip() != ""]
-    sel_group = safe_selectbox("Group", all_groups, key="flt_group")
+    scope_group = scope_sales if sel_group == "All" else scope_sales[scope_sales["Group"] == sel_group]
+    valid_regions = [v for v in scope_group["Region"].unique() if str(v).strip() != ""]
+    sel_region = sidebar_cascading_select("Region", valid_regions, key="sb_region")
 
-    scope_by_sales_group = scope_by_sales if sel_group == "All" else scope_by_sales[scope_by_sales["Group"] == sel_group]
+    scope_region = scope_group if sel_region == "All" else scope_group[scope_group["Region"] == sel_region]
+    valid_projects = [v for v in scope_region["Display Project Name"].unique() if str(v).strip() != ""]
+    sel_pjt = sidebar_cascading_select("Project Name", valid_projects, key="sb_pjt")
 
-    # Region chỉ hiện vùng tương ứng với Sales (và Group) đã chọn
-    valid_regions = [v for v in scope_by_sales_group["Region"].dropna().unique() if str(v).strip() != ""]
-    sel_region = safe_selectbox("Region", valid_regions, key="flt_region")
-
-    scope_by_region = scope_by_sales_group if sel_region == "All" else scope_by_sales_group[scope_by_sales_group["Region"] == sel_region]
-
-    # Project Name chỉ hiện project tương ứng với Sales / Group / Region đã chọn
-    valid_projects = [v for v in scope_by_region["Display Project Name"].dropna().unique() if str(v).strip() != ""]
-    sel_pjt = safe_selectbox("Project Name", valid_projects, key="flt_pjt")
-
-    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="flt_period")
+    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="sb_period")
 
     valid_d = df_act["_act_date"].dropna()
     d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
     d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
-    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="flt_start")
-    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="flt_end")
+    sel_start = st.sidebar.date_input("Start Date", value=d_min, min_value=d_min, max_value=d_max, key="sb_start")
+    sel_end = st.sidebar.date_input("End Date", value=d_max, min_value=d_min, max_value=d_max, key="sb_end")
 
-    # Áp dụng bộ lọc trực tiếp (cập nhật ngay khi đổi filter)
+    ok_clicked = st.sidebar.button("OK", type="primary", use_container_width=True)
+
+    current_selection = {
+        "sales": sel_sales,
+        "group": sel_group,
+        "region": sel_region,
+        "project": sel_pjt,
+        "period": sel_period,
+        "start": sel_start,
+        "end": sel_end,
+    }
+
+    if "applied_filters" not in st.session_state or ok_clicked:
+        st.session_state["applied_filters"] = current_selection
+
+    applied = st.session_state["applied_filters"]
+
     df_f = df_act.copy()
-    if sel_sales != "All":
-        df_f = df_f[df_f["Sales Member"] == sel_sales]
-    if sel_group != "All":
-        df_f = df_f[df_f["Group"] == sel_group]
-    if sel_region != "All":
-        df_f = df_f[df_f["Region"] == sel_region]
-    if sel_pjt != "All":
-        df_f = df_f[df_f["Display Project Name"] == sel_pjt]
-    if sel_period != "All":
-        df_f = df_f[df_f["Period"] == sel_period]
+    if applied["sales"] != "All":
+        df_f = df_f[df_f["Sales Member"] == applied["sales"]]
+    if applied["group"] != "All":
+        df_f = df_f[df_f["Group"] == applied["group"]]
+    if applied["region"] != "All":
+        df_f = df_f[df_f["Region"] == applied["region"]]
+    if applied["project"] != "All":
+        df_f = df_f[df_f["Display Project Name"] == applied["project"]]
+    if applied["period"] != "All":
+        df_f = df_f[df_f["Period"] == applied["period"]]
     df_f = df_f[
         (df_f["_act_date"].isna())
-        | ((df_f["_act_date"] >= pd.to_datetime(sel_start)) & (df_f["_act_date"] <= pd.to_datetime(sel_end)))
+        | (
+            (df_f["_act_date"] >= pd.to_datetime(applied["start"]))
+            & (df_f["_act_date"] <= pd.to_datetime(applied["end"]))
+        )
     ]
 
     # --- SECTION 1: GLOBAL OVERVIEW (CẢ LT) ---
@@ -314,35 +342,35 @@ if act_file and didw_file:
     st.header("🌐 1. Tổng quan cả LT (Global Overview)")
     overview_df = make_stage_chart_df(df_f)
     st.plotly_chart(
-        plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=420),
+        plot_stage_bar(overview_df, "Global Overview (LT): Meeting & Meal Frequency by Project Stage", height=400),
         use_container_width=True,
     )
 
-    # --- SECTION 2: BREAKDOWN BY REGION (THEO TỪNG VÙNG) ---
+    # --- SECTION 2: BREAKDOWN BY REGION ---
     st.markdown("---")
     st.header("🌍 2. Tần suất theo từng Region")
-    regions_to_show = sorted([r for r in df_f["Region"].dropna().unique() if str(r).strip() != ""])
+    regions_to_show = sorted([r for r in df_f["Region"].unique() if str(r).strip() != ""])
     if not regions_to_show:
         st.info("Không có dữ liệu Region theo bộ lọc hiện tại.")
     else:
         for reg in regions_to_show:
             df_reg = df_f[df_f["Region"] == reg]
             st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=360),
+                plot_stage_bar(make_stage_chart_df(df_reg), f"Region: {reg}", height=340),
                 use_container_width=True,
             )
 
-    # --- SECTION 3: BREAKDOWN BY SALES MEMBER (THEO TỪNG SALES) ---
+    # --- SECTION 3: BREAKDOWN BY SALES MEMBER ---
     st.markdown("---")
     st.header("👤 3. Tần suất theo từng Sales Member")
-    sales_to_show = sorted([s for s in df_f["Sales Member"].dropna().unique() if str(s).strip() != ""])
+    sales_to_show = sorted([s for s in df_f["Sales Member"].unique() if str(s).strip() != ""])
     if not sales_to_show:
         st.info("Không có dữ liệu Sales Member theo bộ lọc hiện tại.")
     else:
         for sls in sales_to_show:
             df_sls = df_f[df_f["Sales Member"] == sls]
             st.plotly_chart(
-                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=360),
+                plot_stage_bar(make_stage_chart_df(df_sls), f"Sales Member: {sls}", height=340),
                 use_container_width=True,
             )
 
