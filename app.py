@@ -8,7 +8,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Meeting Analysis App (LT Only)", layout="wide")
 st.title("📊 Meeting Analysis App — LT Only")
-st.caption("Chỉ phân tích dữ liệu LT: Tần suất Meeting & Meal theo 9 giai đoạn dự án (khối Plan) và Non-Relevant — Tổng quan LT, theo Region & theo Sales")
+st.caption("Chỉ tính dữ liệu LT: Tần suất Meeting & Meal theo 9 giai đoạn dự án (khối Plan) và Non-Relevant — Tổng quan LT, theo Region & theo Sales")
 
 STAGES_9 = [
     "Chance",
@@ -119,13 +119,11 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFram
     df_act_raw = read_excel_positional_cached(act_bytes, sheet_index=1)
     df_didw_raw = read_excel_positional_cached(didw_bytes, sheet_index=1)
 
-    # Chỉ giữ Sector == LT ở cả 2 file
     if "Sector" in df_act_raw.columns:
         df_act_raw = df_act_raw[df_act_raw["Sector"].astype(str).str.strip().str.upper() == "LT"].copy()
     if "Sector" in df_didw_raw.columns:
         df_didw_raw = df_didw_raw[df_didw_raw["Sector"].astype(str).str.strip().str.upper() == "LT"].copy()
 
-    # Chỉ giữ các Region thuộc LT có trong DIDW LT (nếu DIDW có cột Region)
     if "Region" in df_didw_raw.columns and "Region" in df_act_raw.columns:
         lt_regions = {
             norm_text(r) for r in df_didw_raw["Region"].dropna().unique() if str(r).strip() != ""
@@ -176,7 +174,6 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> pd.DataFram
         df_act["Region"] if "Region" in df_act.columns else pd.Series("Unassigned", index=df_act.index)
     ).fillna("Unassigned").astype(str)
     df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
-    df_act["Period"] = df_act["_act_date"].dt.quarter.map({1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}).fillna("Unknown")
 
     didw_cust_keys = (
         df_didw_raw["Customer Name"].apply(norm_text).tolist()
@@ -306,8 +303,6 @@ if act_file and didw_file:
     valid_projects = [v for v in scope_region["Display Project Name"].unique() if str(v).strip() != ""]
     sel_pjt = sidebar_cascading_select("Project Name", valid_projects, key="sb_pjt")
 
-    sel_period = st.sidebar.selectbox("Period", ["All", "Q1", "Q2", "Q3", "Q4"], index=0, key="sb_period")
-
     valid_d = df_act["_act_date"].dropna()
     d_min = valid_d.min().date() if not valid_d.empty else pd.Timestamp("2025-01-01").date()
     d_max = valid_d.max().date() if not valid_d.empty else pd.Timestamp("2026-12-31").date()
@@ -321,7 +316,6 @@ if act_file and didw_file:
         "group": sel_group,
         "region": sel_region,
         "project": sel_pjt,
-        "period": sel_period,
         "start": sel_start,
         "end": sel_end,
     }
@@ -340,8 +334,6 @@ if act_file and didw_file:
         df_f = df_f[df_f["Region"] == applied["region"]]
     if applied["project"] != "All":
         df_f = df_f[df_f["Display Project Name"] == applied["project"]]
-    if applied["period"] != "All":
-        df_f = df_f[df_f["Period"] == applied["period"]]
     df_f = df_f[
         (df_f["_act_date"].isna())
         | (
