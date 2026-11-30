@@ -1,9 +1,11 @@
 import io
-import pandas as pd
-import plotly.express as px
+import os
+import xml.etree.ElementTree as ET
 import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.utils.dataframe import dataframe_to_rows
+import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 st.set_page_config(
@@ -42,13 +44,88 @@ STAGE_COLS_DIDW = [
 ]
 
 
-@st.cache_data
-def process_data(file_act, file_didw):
-  df_act = pd.read_excel(file_act)
-  df_didw = pd.read_excel(file_didw)
+def _get_bytes_and_name(file_input):
+  if isinstance(file_input, str):
+    if not os.path.exists(file_input):
+      raise FileNotFoundError(f"Không tìm thấy file: {file_input}")
+    with open(file_input, "rb") as f:
+      return f.read(), file_input
+  return file_input.getvalue(), getattr(file_input, "name", "uploaded_file")
 
-  df_act.columns = [c.strip(".").strip() for c in df_act.columns]
-  df_didw.columns = [c.strip(".").strip() for c in df_didw.columns]
+
+def _read_spreadsheet_xml(raw_bytes):
+  root = ET.fromstring(raw_bytes)
+  ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
+  rows = []
+  for row in root.findall(".//ss:Worksheet[1]//ss:Table/ss:Row", ns):
+    vals = []
+    for cell in row.findall("ss:Cell", ns):
+      data_el = cell.find("ss:Data", ns)
+      vals.append(data_el.text if data_el is not None else None)
+    if any(v is not None for v in vals):
+      rows.append(vals)
+  if len(rows) < 2:
+    raise ValueError("Không đủ dòng dữ liệu trong XML")
+  header = [str(h).strip() if h is not None else "" for h in rows[0]]
+  data_rows = rows[1:]
+  max_len = len(header)
+  normalized = [
+      (r + [None] * (max_len - len(r)))[:max_len] for r in data_rows
+  ]
+  return pd.DataFrame(normalized, columns=header)
+
+
+@st.cache_data
+def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
+  try:
+    return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+  except Exception:
+    pass
+
+  try:
+    return pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd")
+  except Exception:
+    pass
+
+  try:
+    return _read_spreadsheet_xml(raw_bytes)
+  except Exception:
+    pass
+
+  try:
+    tables = pd.read_html(io.BytesIO(raw_bytes))
+    if tables:
+      return max(tables, key=lambda t: t.shape[0] * t.shape[1])
+  except Exception:
+    pass
+
+  for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1", "utf-16"):
+    for sep in ("\t", ",", ";", "|"):
+      try:
+        df = pd.read_csv(
+            io.BytesIO(raw_bytes), encoding=enc, sep=sep, engine="python"
+        )
+        if df.shape[1] > 1:
+          return df
+      except Exception:
+        continue
+
+  raise ValueError(
+      f"Không thể đọc file '{file_name}'. File có thể bị mã hóa bảo mật"
+      " (Password/IRM/DRM) hoặc sai cấu trúc."
+  )
+
+
+@st.cache_data
+def process_data(
+    act_bytes: bytes, act_name: str, didw_bytes: bytes, didw_name: str
+):
+  df_act_raw = read_flexible_from_bytes(act_bytes, act_name)
+  df_didw = read_flexible_from_bytes(didw_bytes, didw_name)
+
+  df_act = df_act_raw.copy()
+  df_act.columns = [str(c).strip(".").strip() for c in df_act.columns]
+  df_didw.columns = [str(c).strip(".").strip() for c in df_didw.columns]
 
   if "Sector" in df_act.columns:
     df_act = df_act[df_act["Sector"].astype(str).str.upper() == "LT"]
@@ -63,7 +140,7 @@ def process_data(file_act, file_didw):
   valid_types = meeting_types + meal_types
 
   df_act_clean = df_act[
-      df_act["Type"].astype(str).str.lower().isin(valid_types)
+      df_act["Type"].astype(str).str.lower().str.strip().isin(valid_types)
   ].copy()
   df_act_clean["Date"] = pd.to_datetime(
       df_act_clean["Date"], errors="coerce"
@@ -71,9 +148,7 @@ def process_data(file_act, file_didw):
 
   def get_act_category(t):
     t_str = str(t).lower().strip()
-    if t_str in meal_types:
-      return "Meal"
-    return "Meeting"
+    return "Meal" if t_str in meal_types else "Meeting"
 
   df_act_clean["Activity_Category"] = df_act_clean["Type"].apply(
       get_act_category
@@ -135,26 +210,52 @@ def process_data(file_act, file_didw):
     assigned_stages.append(assigned_stage)
 
   df_act_clean["Assigned_Stage"] = assigned_stages
-  return df_act_clean, df_didw
+  return df_act_clean, df_didw, df_act_raw
 
 
 st.sidebar.header("📁 Upload Raw Data")
 uploaded_act = st.sidebar.file_uploader(
-    "Upload Activity Detail (.xlsx)", type=["xlsx"]
+    "Upload Activity Detail (.xlsx)", type=["xlsx", "xls", "csv", "xml"]
 )
-uploaded_didw = st.sidebar.file_uploader("Upload DIDW (.xlsx)", type=["xlsx"])
+uploaded_didw = st.sidebar.file_uploader(
+    "Upload DIDW (.xlsx)", type=["xlsx", "xls", "csv", "xml"]
+)
 
-default_act = (
+show_debug = st.sidebar.checkbox("🔬 Xem header raw của file khi lỗi", value=True)
+if show_debug and uploaded_act is not None:
+  preview_bytes = uploaded_act.getvalue()[:250]
+  st.sidebar.caption("Activity Detail - 250 bytes đầu:")
+  st.sidebar.code(str(preview_bytes))
+  st.sidebar.code(preview_bytes.decode("utf-8", errors="replace"))
+
+fallback_act = "20261106_Activity Detail(Attendee included).xlsx"
+fallback_didw = "DIDW_12T (41).xlsx"
+
+act_input = (
     uploaded_act
     if uploaded_act is not None
-    else "20261106_Activity Detail(Attendee included).xlsx"
+    else (fallback_act if os.path.exists(fallback_act) else None)
 )
-default_didw = (
-    uploaded_didw if uploaded_didw is not None else "DIDW_12T (41).xlsx"
+didw_input = (
+    uploaded_didw
+    if uploaded_didw is not None
+    else (fallback_didw if os.path.exists(fallback_didw) else None)
 )
 
+if act_input is None or didw_input is None:
+  st.info(
+      "👆 Vui lòng upload đầy đủ cả 2 file (`Activity Detail` và `DIDW`) ở thanh"
+      " bên trái để bắt đầu."
+  )
+  st.stop()
+
 try:
-  df_processed, df_didw_raw = process_data(default_act, default_didw)
+  act_bytes, act_name = _get_bytes_and_name(act_input)
+  didw_bytes, didw_name = _get_bytes_and_name(didw_input)
+
+  df_processed, df_didw_raw, df_act_original = process_data(
+      act_bytes, act_name, didw_bytes, didw_name
+  )
 
   st.sidebar.markdown("---")
   st.sidebar.header("🔍 Filters")
@@ -182,8 +283,13 @@ try:
   )
   selected_pjt = st.sidebar.selectbox("Project Name", pjt_list)
 
-  min_date = df_processed["Date"].min().date()
-  max_date = df_processed["Date"].max().date()
+  valid_dates = df_processed["Date"].dropna()
+  if valid_dates.empty:
+    st.warning("Không tìm thấy cột ngày hợp lệ trong dữ liệu Activity Detail.")
+    st.stop()
+
+  min_date = valid_dates.min().date()
+  max_date = valid_dates.max().date()
 
   st.sidebar.markdown("---")
   st.sidebar.markdown("📅 **Period**")
@@ -211,17 +317,14 @@ try:
           & (df_filtered["Date"].dt.date <= end_date)
       ]
 
-    # --- MAIN DASHBOARD ---
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Filtered Activities (LT)", len(df_filtered))
     col2.metric("Participating Sales", df_filtered["Sales Member"].nunique())
     col3.metric("Total Projects", df_filtered["Project Name"].nunique())
 
     st.markdown("---")
-
     categories_order = STAGES + ["Non-Relevant"]
 
-    # 1. Global Overview (LT / All Region)
     st.subheader(
         "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
     )
@@ -258,7 +361,6 @@ try:
     )
     st.plotly_chart(fig_global, use_container_width=True, key="global_chart")
 
-    # 2. Breakdown by Region
     st.subheader("🌍 Breakdown by Region (LT)")
     regions = sorted(df_filtered["Region"].dropna().unique().tolist())
     region_data_dict = {}
@@ -305,7 +407,6 @@ try:
     else:
       st.info("No region data available.")
 
-    # 3. Breakdown by Sales Member
     st.subheader("👤 Breakdown by Sales Member (LT)")
     sales_members = sorted(df_filtered["Sales Member"].dropna().unique().tolist())
     sales_data_dict = {}
@@ -356,10 +457,8 @@ try:
     st.subheader("📋 Detailed Data Table")
     st.dataframe(df_filtered, use_container_width=True)
 
-    # --- EXCEL EXPORT CHUYÊN NGHIỆP: CHỐNG CHỒNG CHÉO BIỂU ĐỒ ---
     wb = openpyxl.Workbook()
 
-    # Sheet 1: Global Summary & Chart
     ws_global = wb.active
     ws_global.title = "Global Summary"
     for r in dataframe_to_rows(df_global_plot, index=False, header=True):
@@ -371,7 +470,6 @@ try:
     chart_global.title = "Global Overview: Meeting & Meal by Stage"
     chart_global.y_axis.title = "Count"
     chart_global.x_axis.title = "Project Stage"
-
     chart_global.dataLabels = openpyxl.chart.label.DataLabelList()
     chart_global.dataLabels.showVal = True
     chart_global.dataLabels.showCatName = False
@@ -389,7 +487,6 @@ try:
     chart_global.width = 24
     ws_global.add_chart(chart_global, "F2")
 
-    # Sheet 2: Region Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if region_data_dict:
       ws_region = wb.create_sheet(title="Region Breakdown")
       curr_row = 1
@@ -408,7 +505,6 @@ try:
         chart_r.title = f"Region: {reg}"
         chart_r.y_axis.title = "Count"
         chart_r.x_axis.title = "Project Stage"
-
         chart_r.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_r.dataLabels.showVal = True
         chart_r.dataLabels.showCatName = False
@@ -432,11 +528,8 @@ try:
         chart_r.height = 11
         chart_r.width = 22
         ws_region.add_chart(chart_r, f"F{table_start_row}")
-
-        # Tăng khoảng cách cách biệt an toàn (22 dòng trống) để các biểu đồ không bao giờ chạm nhau
         curr_row = table_start_row + 22
 
-    # Sheet 3: Sales Breakdown (Khoảng cách an toàn chống đè biểu đồ)
     if sales_data_dict:
       ws_sales = wb.create_sheet(title="Sales Breakdown")
       curr_row_s = 1
@@ -455,7 +548,6 @@ try:
         chart_s.title = f"Sales: {sales_m}"
         chart_s.y_axis.title = "Count"
         chart_s.x_axis.title = "Project Stage"
-
         chart_s.dataLabels = openpyxl.chart.label.DataLabelList()
         chart_s.dataLabels.showVal = True
         chart_s.dataLabels.showCatName = False
@@ -479,11 +571,8 @@ try:
         chart_s.height = 11
         chart_s.width = 22
         ws_sales.add_chart(chart_s, f"F{table_start_s}")
-
-        # Tăng khoảng cách cách biệt an toàn (22 dòng trống) cho từng sales
         curr_row_s = table_start_s + 22
 
-    # Sheet 4: Filtered Details
     ws_details = wb.create_sheet(title="Filtered Details")
     df_details_export = df_filtered.copy()
     if "Date" in df_details_export.columns:
@@ -491,9 +580,8 @@ try:
     for r in dataframe_to_rows(df_details_export, index=False, header=True):
       ws_details.append(r)
 
-    # Sheet 5: Original Raw Data
     ws_raw = wb.create_sheet(title="Original Raw Data")
-    df_raw_export = pd.read_excel(default_act)
+    df_raw_export = df_act_original.copy()
     if "Date" in df_raw_export.columns:
       df_raw_export["Date"] = df_raw_export["Date"].astype(str)
     for r in dataframe_to_rows(df_raw_export, index=False, header=True):
@@ -519,6 +607,6 @@ try:
 
 except Exception as e:
   st.warning(
-      "⚠️ Vui lòng upload đầy đủ cả 2 file Excel (`Activity Detail` và `DIDW`)"
+      "⚠️ Vui lòng upload đầy đủ cả 2 file (`Activity Detail` và `DIDW`)"
       f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
   )
