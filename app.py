@@ -1,6 +1,7 @@
 import io
 import os
 import xml.etree.ElementTree as ET
+import zipfile
 import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.utils.dataframe import dataframe_to_rows
@@ -53,6 +54,121 @@ def _get_bytes_and_name(file_input):
   return file_input.getvalue(), getattr(file_input, "name", "uploaded_file")
 
 
+def _col_ref_to_idx(cell_ref: str) -> int:
+  """Chuyển mã ô như 'A1', 'AB12' thành chỉ số cột (0-based)."""
+  letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+  idx = 0
+  for ch in letters:
+    idx = idx * 26 + (ord(ch) - ord("A") + 1)
+  return max(0, idx - 1)
+
+
+def _read_xlsx_zip_raw(raw_bytes: bytes) -> pd.DataFrame:
+  """Đọc trực tiếp sharedStrings.xml và sheet*.xml bên trong file ZIP (.xlsx)
+
+  khi cấu trúc workbook/rels bị thiếu hoặc lệch chuẩn khiến pandas/openpyxl từ chối.
+  """
+  with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+    names = zf.namelist()
+    sheet_files = sorted(
+        [n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")],
+        key=lambda x: x,
+    )
+    if not sheet_files:
+      raise ValueError("Không tìm thấy sheet XML nào trong file ZIP")
+
+    # Đọc sharedStrings nếu có
+    shared_strings = []
+    if "xl/sharedStrings.xml" in names:
+      ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+      for si in ss_root.iter():
+        if si.tag.endswith("}si"):
+          texts = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
+          shared_strings.append("".join(texts))
+
+    best_df = None
+    best_cells = 0
+
+    for sf in sheet_files:
+      root = ET.fromstring(zf.read(sf))
+      parsed_rows = []
+      max_col = 0
+
+      for row_el in root.iter():
+        if not row_el.tag.endswith("}row"):
+          continue
+        row_map = {}
+        for c_el in row_el:
+          if not c_el.tag.endswith("}c"):
+            continue
+          c_type = c_el.attrib.get("t", "")
+          c_ref = c_el.attrib.get("r", "")
+          col_idx = _col_ref_to_idx(c_ref) if c_ref else len(row_map)
+
+          val = None
+          if c_type == "inlineStr":
+            texts = [t.text or "" for t in c_el.iter() if t.tag.endswith("}t")]
+            val = "".join(texts)
+          else:
+            v_el = next((ch for ch in c_el if ch.tag.endswith("}v")), None)
+            if v_el is not None and v_el.text is not None:
+              raw_v = v_el.text.strip()
+              if c_type == "s":
+                try:
+                  s_idx = int(raw_v)
+                  val = (
+                      shared_strings[s_idx]
+                      if 0 <= s_idx < len(shared_strings)
+                      else raw_v
+                  )
+                except ValueError:
+                  val = raw_v
+              elif c_type == "b":
+                val = raw_v == "1"
+              else:
+                val = raw_v
+
+          if val is not None:
+            row_map[col_idx] = val
+            if col_idx + 1 > max_col:
+              max_col = col_idx + 1
+
+        if row_map:
+          parsed_rows.append(row_map)
+
+      if len(parsed_rows) < 2 or max_col == 0:
+        continue
+
+      dense_rows = [
+          [r.get(i, None) for i in range(max_col)] for r in parsed_rows
+      ]
+      # Tìm dòng đầu tiên có nhiều cột không rỗng làm header
+      header_idx = 0
+      best_header_cnt = -1
+      for idx_r, r_vals in enumerate(dense_rows[:10]):
+        cnt = sum(1 for x in r_vals if x is not None and str(x).strip() != "")
+        if cnt > best_header_cnt:
+          best_header_cnt = cnt
+          header_idx = idx_r
+
+      raw_headers = dense_rows[header_idx]
+      headers = [
+          (str(h).strip() if h is not None and str(h).strip() != "" else f"Col_{i}")
+          for i, h in enumerate(raw_headers)
+      ]
+      data_rows = dense_rows[header_idx + 1 :]
+      df = pd.DataFrame(data_rows, columns=headers).dropna(how="all")
+
+      non_empty_cells = int(df.notna().sum().sum())
+      if non_empty_cells > best_cells:
+        best_cells = non_empty_cells
+        best_df = df
+
+    if best_df is None or best_df.empty:
+      raise ValueError("Không trích xuất được dữ liệu từ sheet XML")
+    return best_df
+
+
 def _read_spreadsheet_xml(raw_bytes):
   root = ET.fromstring(raw_bytes)
   ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
@@ -79,7 +195,15 @@ def _read_spreadsheet_xml(raw_bytes):
 def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   errors = []
 
-  # 1. Thử đọc bằng openpyxl (duyệt từng sheet để lấy sheet đầu tiên không rỗng)
+  # 1. Thử calamine (nhanh và chịu lỗi cấu trúc .xlsx tốt hơn openpyxl)
+  try:
+    df = pd.read_excel(io.BytesIO(raw_bytes), engine="calamine")
+    if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
+      return df
+  except Exception as e:
+    errors.append(f"calamine: {e}")
+
+  # 2. Thử openpyxl từng sheet
   try:
     wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
     for sheet_name in wb.sheetnames:
@@ -91,8 +215,17 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   except Exception as e:
     errors.append(f"openpyxl: {e}")
 
-  # 2. Thử các engine khác nếu có cài đặt
-  for eng in ("calamine", "xlrd", "pyxlsb"):
+  # 3. Đọc trực tiếp ZIP/XML bên trong file .xlsx khi thiếu/lệch workbook.xml hoặc .rels
+  if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+    try:
+      df = _read_xlsx_zip_raw(raw_bytes)
+      if isinstance(df, pd.DataFrame) and not df.empty:
+        return df
+    except Exception as e:
+      errors.append(f"zip_xml: {e}")
+
+  # 4. Thử các engine Excel khác (.xls / .xlsb)
+  for eng in ("xlrd", "pyxlsb"):
     try:
       df = pd.read_excel(io.BytesIO(raw_bytes), engine=eng)
       if isinstance(df, pd.DataFrame) and not df.dropna(how="all").empty:
@@ -100,7 +233,7 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
     except Exception as e:
       errors.append(f"{eng}: {e}")
 
-  # 3. SpreadsheetML (.xml)
+  # 5. SpreadsheetML (.xml)
   try:
     df = _read_spreadsheet_xml(raw_bytes)
     if isinstance(df, pd.DataFrame) and not df.empty:
@@ -108,7 +241,7 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   except Exception as e:
     errors.append(f"xml: {e}")
 
-  # 4. Bảng HTML xuất từ hệ thống web/ERP
+  # 6. Bảng HTML
   try:
     tables = pd.read_html(io.BytesIO(raw_bytes))
     if tables:
@@ -116,7 +249,7 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
   except Exception as e:
     errors.append(f"html: {e}")
 
-  # 5. CSV / TSV / Text phân tách
+  # 7. CSV / TSV
   for enc in (
       "utf-8-sig",
       "utf-8",
@@ -136,7 +269,7 @@ def read_flexible_from_bytes(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
       except Exception:
         continue
 
-  detail_msg = " | ".join(errors[-3:]) if errors else "Không rõ nguyên nhân"
+  detail_msg = " | ".join(errors) if errors else "Không rõ nguyên nhân"
   raise ValueError(f"Không thể đọc file '{file_name}' -> {detail_msg}")
 
 
