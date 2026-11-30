@@ -58,12 +58,52 @@ def _norm(val) -> str:
 def _parse_dates_series(series: pd.Series) -> pd.Series:
   """Chuyển cột ngày an toàn, hỗ trợ cả chuỗi ngày lẫn số serial ngày của Excel."""
   s_num = pd.to_numeric(series, errors="coerce")
-  dt_from_num = pd.to_datetime(s_num, unit="D", origin="1899-12-30", errors="coerce")
-  # Chỉ nhận số serial trong khoảng hợp lý (năm ~1990-2040 => 32874 đến 51137)
+  dt_from_num = pd.to_datetime(
+      s_num, unit="D", origin="1899-12-30", errors="coerce"
+  )
   valid_serial = s_num.notna() & (s_num >= 25000) & (s_num <= 60000)
   dt_direct = pd.to_datetime(series, errors="coerce")
   result = dt_direct.where(~valid_serial, dt_from_num)
   return result.dt.normalize()
+
+
+def _resolve_stage_cols(df_didw: pd.DataFrame) -> list:
+  """Tìm cột tương ứng với từng stage trong STAGES cho file DIDW."""
+  resolved = []
+  cols = list(df_didw.columns)
+  cols_norm_map = {_norm(c): c for c in cols}
+
+  for idx, stage in enumerate(STAGES):
+    preferred_col = STAGE_COLS_DIDW[idx]
+    if preferred_col in df_didw.columns:
+      resolved.append(preferred_col)
+      continue
+
+    stage_norm = _norm(stage)
+    # Ưu tiên cột khớp '<stage>.1'
+    if f"{stage_norm}.1" in cols_norm_map:
+      resolved.append(cols_norm_map[f"{stage_norm}.1"])
+      continue
+
+    # Tìm các cột có chứa tên stage (ưu tiên cột có .1 hoặc có chữ date)
+    candidates = [
+        c for c in cols if stage_norm and re.search(rf"\b{re.escape(stage_norm)}\b", _norm(c))
+    ]
+    if not candidates:
+      candidates = [c for c in cols if stage_norm and stage_norm in _norm(c)]
+
+    if candidates:
+      candidates.sort(
+          key=lambda c: (
+              0 if ".1" in _norm(c) else (1 if "date" in _norm(c) else 2),
+              len(str(c)),
+          )
+      )
+      resolved.append(candidates[0])
+    else:
+      resolved.append(None)
+
+  return resolved
 
 
 def _col_ref_to_idx(cell_ref: str) -> int:
@@ -279,8 +319,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
       get_act_category
   )
 
-  for col in STAGE_COLS_DIDW:
-    if col in df_didw.columns:
+  resolved_stage_cols = _resolve_stage_cols(df_didw)
+  for col in resolved_stage_cols:
+    if col and col in df_didw.columns:
       df_didw[col] = _parse_dates_series(df_didw[col])
 
   didw_sales_pjt_dict = {}
@@ -295,7 +336,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
     cust = _norm(didw_row.get("Customer Name"))
 
     stages_dates = []
-    for s_name, col in zip(STAGES, STAGE_COLS_DIDW):
+    for s_name, col in zip(STAGES, resolved_stage_cols):
+      if not col:
+        continue
       d = didw_row.get(col)
       if pd.notna(d):
         stages_dates.append((s_name, pd.to_datetime(d).normalize()))
@@ -353,6 +396,9 @@ def process_data(act_bytes: bytes, didw_bytes: bytes):
   diag_info = {
       "didw_rows_with_dates": didw_rows_with_dates,
       "matched_key_count": matched_key_count,
+      "resolved_stage_cols": {
+          s: c for s, c in zip(STAGES, resolved_stage_cols) if c
+      },
       "didw_cols": list(df_didw.columns),
       "act_cols": list(df_act_clean.columns),
   }
@@ -454,9 +500,15 @@ try:
       ]
 
     with st.expander("🩺 Chẩn đoán khớp dữ liệu DIDW & Activity"):
-      st.write("Số dòng DIDW có ít nhất 1 ngày stage:", diag_info["didw_rows_with_dates"])
-      st.write("Số dòng Activity khớp được khóa với DIDW:", diag_info["matched_key_count"])
-      st.write("Các cột DIDW có ngày stage:", [c for c in STAGE_COLS_DIDW if c in diag_info["didw_cols"]])
+      st.write(
+          "Số dòng DIDW có ít nhất 1 ngày stage:",
+          diag_info["didw_rows_with_dates"],
+      )
+      st.write(
+          "Số dòng Activity khớp được khóa với DIDW:",
+          diag_info["matched_key_count"],
+      )
+      st.write("Cột stage nhận diện được:", diag_info["resolved_stage_cols"])
       st.write("Tên cột DIDW:", diag_info["didw_cols"])
 
     # --- MAIN DASHBOARD ---
