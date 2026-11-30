@@ -319,3 +319,294 @@ try:
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Filtered Activities (LT)", len(df_filtered))
+    col2.metric("Participating Sales", df_filtered["Sales Member"].nunique())
+    col3.metric("Total Projects", df_filtered["Project Name"].nunique())
+
+    st.markdown("---")
+    categories_order = STAGES + ["Non-Relevant"]
+
+    st.subheader(
+        "📈 Global Overview: Meeting & Meal Frequency by Project Stage (LT)"
+    )
+    df_grouped_global = (
+        df_filtered.groupby(["Assigned_Stage", "Activity_Category"])
+        .size()
+        .unstack(fill_value=0)
+    )
+    for col_name in ["Meeting", "Meal"]:
+      if col_name not in df_grouped_global.columns:
+        df_grouped_global[col_name] = 0
+    df_grouped_global = df_grouped_global[["Meeting", "Meal"]].reindex(
+        categories_order, fill_value=0
+    )
+    df_global_plot = df_grouped_global.reset_index()
+
+    fig_global = px.bar(
+        df_global_plot,
+        x="Assigned_Stage",
+        y=["Meeting", "Meal"],
+        barmode="group",
+        text_auto=True,
+        labels={
+            "Assigned_Stage": "Project Stage",
+            "value": "Count",
+            "variable": "Activity Type",
+        },
+        color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
+    )
+    fig_global.update_layout(
+        xaxis_title="Project Stage",
+        yaxis_title="Count",
+        legend_title="Activity Type",
+    )
+    st.plotly_chart(fig_global, use_container_width=True, key="global_chart")
+
+    st.subheader("🌍 Breakdown by Region (LT)")
+    regions = sorted(df_filtered["Region"].dropna().unique().tolist())
+    region_data_dict = {}
+    if regions:
+      for reg in regions:
+        st.markdown(f"**Region: {reg}**")
+        df_reg = df_filtered[df_filtered["Region"] == reg]
+        df_reg_grouped = (
+            df_reg.groupby(["Assigned_Stage", "Activity_Category"])
+            .size()
+            .unstack(fill_value=0)
+        )
+        for col_name in ["Meeting", "Meal"]:
+          if col_name not in df_reg_grouped.columns:
+            df_reg_grouped[col_name] = 0
+        df_reg_grouped = df_reg_grouped[["Meeting", "Meal"]].reindex(
+            categories_order, fill_value=0
+        )
+        df_reg_plot = df_reg_grouped.reset_index()
+        region_data_dict[reg] = df_reg_plot
+
+        fig_reg = px.bar(
+            df_reg_plot,
+            x="Assigned_Stage",
+            y=["Meeting", "Meal"],
+            barmode="group",
+            text_auto=True,
+            labels={
+                "Assigned_Stage": "Project Stage",
+                "value": "Count",
+                "variable": "Activity Type",
+            },
+            color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
+        )
+        fig_reg.update_layout(
+            xaxis_title="Project Stage",
+            yaxis_title="Count",
+            legend_title="Activity Type",
+            height=350,
+        )
+        st.plotly_chart(
+            fig_reg, use_container_width=True, key=f"reg_chart_{reg}"
+        )
+    else:
+      st.info("No region data available.")
+
+    st.subheader("👤 Breakdown by Sales Member (LT)")
+    sales_members = sorted(df_filtered["Sales Member"].dropna().unique().tolist())
+    sales_data_dict = {}
+    if sales_members:
+      for sales_m in sales_members:
+        st.markdown(f"**Sales Member: {sales_m}**")
+        df_s = df_filtered[df_filtered["Sales Member"] == sales_m]
+        df_s_grouped = (
+            df_s.groupby(["Assigned_Stage", "Activity_Category"])
+            .size()
+            .unstack(fill_value=0)
+        )
+        for col_name in ["Meeting", "Meal"]:
+          if col_name not in df_s_grouped.columns:
+            df_s_grouped[col_name] = 0
+        df_s_grouped = df_s_grouped[["Meeting", "Meal"]].reindex(
+            categories_order, fill_value=0
+        )
+        df_s_plot = df_s_grouped.reset_index()
+        sales_data_dict[sales_m] = df_s_plot
+
+        fig_s = px.bar(
+            df_s_plot,
+            x="Assigned_Stage",
+            y=["Meeting", "Meal"],
+            barmode="group",
+            text_auto=True,
+            labels={
+                "Assigned_Stage": "Project Stage",
+                "value": "Count",
+                "variable": "Activity Type",
+            },
+            color_discrete_map={"Meeting": "#636EFA", "Meal": "#EF553B"},
+        )
+        fig_s.update_layout(
+            xaxis_title="Project Stage",
+            yaxis_title="Count",
+            legend_title="Activity Type",
+            height=320,
+        )
+        st.plotly_chart(
+            fig_s, use_container_width=True, key=f"sales_chart_{sales_m}"
+        )
+    else:
+      st.info("No sales member data available.")
+
+    st.markdown("---")
+    st.subheader("📋 Detailed Data Table")
+    st.dataframe(df_filtered, use_container_width=True)
+
+    wb = openpyxl.Workbook()
+
+    ws_global = wb.active
+    ws_global.title = "Global Summary"
+    for r in dataframe_to_rows(df_global_plot, index=False, header=True):
+      ws_global.append(r)
+
+    chart_global = BarChart()
+    chart_global.type = "col"
+    chart_global.style = 10
+    chart_global.title = "Global Overview: Meeting & Meal by Stage"
+    chart_global.y_axis.title = "Count"
+    chart_global.x_axis.title = "Project Stage"
+    chart_global.dataLabels = openpyxl.chart.label.DataLabelList()
+    chart_global.dataLabels.showVal = True
+    chart_global.dataLabels.showCatName = False
+    chart_global.dataLabels.showSerName = False
+
+    data_ref_g = Reference(
+        ws_global, min_col=2, min_row=1, max_row=len(df_global_plot) + 1, max_col=3
+    )
+    cats_ref_g = Reference(
+        ws_global, min_col=1, min_row=2, max_row=len(df_global_plot) + 1
+    )
+    chart_global.add_data(data_ref_g, titles_from_data=True)
+    chart_global.set_categories(cats_ref_g)
+    chart_global.height = 13
+    chart_global.width = 24
+    ws_global.add_chart(chart_global, "F2")
+
+    if region_data_dict:
+      ws_region = wb.create_sheet(title="Region Breakdown")
+      curr_row = 1
+      for reg, df_r_plot in region_data_dict.items():
+        ws_region.cell(row=curr_row, column=1, value=f"Region: {reg}")
+        curr_row += 1
+        table_start_row = curr_row
+        for r in dataframe_to_rows(df_r_plot, index=False, header=True):
+          ws_region.append(r)
+          curr_row += 1
+        table_end_row = curr_row - 1
+
+        chart_r = BarChart()
+        chart_r.type = "col"
+        chart_r.style = 10
+        chart_r.title = f"Region: {reg}"
+        chart_r.y_axis.title = "Count"
+        chart_r.x_axis.title = "Project Stage"
+        chart_r.dataLabels = openpyxl.chart.label.DataLabelList()
+        chart_r.dataLabels.showVal = True
+        chart_r.dataLabels.showCatName = False
+        chart_r.dataLabels.showSerName = False
+
+        data_ref_r = Reference(
+            ws_region,
+            min_col=2,
+            min_row=table_start_row,
+            max_row=table_end_row,
+            max_col=3,
+        )
+        cats_ref_r = Reference(
+            ws_region,
+            min_col=1,
+            min_row=table_start_row + 1,
+            max_row=table_end_row,
+        )
+        chart_r.add_data(data_ref_r, titles_from_data=True)
+        chart_r.set_categories(cats_ref_r)
+        chart_r.height = 11
+        chart_r.width = 22
+        ws_region.add_chart(chart_r, f"F{table_start_row}")
+        curr_row = table_start_row + 22
+
+    if sales_data_dict:
+      ws_sales = wb.create_sheet(title="Sales Breakdown")
+      curr_row_s = 1
+      for sales_m, df_s_plot in sales_data_dict.items():
+        ws_sales.cell(row=curr_row_s, column=1, value=f"Sales Member: {sales_m}")
+        curr_row_s += 1
+        table_start_s = curr_row_s
+        for r in dataframe_to_rows(df_s_plot, index=False, header=True):
+          ws_sales.append(r)
+          curr_row_s += 1
+        table_end_s = curr_row_s - 1
+
+        chart_s = BarChart()
+        chart_s.type = "col"
+        chart_s.style = 10
+        chart_s.title = f"Sales: {sales_m}"
+        chart_s.y_axis.title = "Count"
+        chart_s.x_axis.title = "Project Stage"
+        chart_s.dataLabels = openpyxl.chart.label.DataLabelList()
+        chart_s.dataLabels.showVal = True
+        chart_s.dataLabels.showCatName = False
+        chart_s.dataLabels.showSerName = False
+
+        data_ref_s = Reference(
+            ws_sales,
+            min_col=2,
+            min_row=table_start_s,
+            max_row=table_end_s,
+            max_col=3,
+        )
+        cats_ref_s = Reference(
+            ws_sales,
+            min_col=1,
+            min_row=table_start_s + 1,
+            max_row=table_end_s,
+        )
+        chart_s.add_data(data_ref_s, titles_from_data=True)
+        chart_s.set_categories(cats_ref_s)
+        chart_s.height = 11
+        chart_s.width = 22
+        ws_sales.add_chart(chart_s, f"F{table_start_s}")
+        curr_row_s = table_start_s + 22
+
+    ws_details = wb.create_sheet(title="Filtered Details")
+    df_details_export = df_filtered.copy()
+    if "Date" in df_details_export.columns:
+      df_details_export["Date"] = df_details_export["Date"].astype(str)
+    for r in dataframe_to_rows(df_details_export, index=False, header=True):
+      ws_details.append(r)
+
+    ws_raw = wb.create_sheet(title="Original Raw Data")
+    df_raw_export = df_act_original.copy()
+    if "Date" in df_raw_export.columns:
+      df_raw_export["Date"] = df_raw_export["Date"].astype(str)
+    for r in dataframe_to_rows(df_raw_export, index=False, header=True):
+      ws_raw.append(r)
+
+    output = io.BytesIO()
+    wb.save(output)
+    excel_data = output.getvalue()
+
+    st.download_button(
+        label="📥 Download Complete Report (.xlsx)",
+        data=excel_data,
+        file_name="Meeting_Meal_Full_Charts_Report.xlsx",
+        mime=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+    )
+  else:
+    st.info(
+        "👆 Vui lòng upload file raw data, tùy chỉnh các bộ lọc và bấm nút **✅"
+        " OK - Apply Report** để hiển thị toàn bộ báo cáo."
+    )
+
+except Exception as e:
+  st.warning(
+      "⚠️ Vui lòng upload đầy đủ cả 2 file (`Activity Detail` và `DIDW`)"
+      f" hoặc kiểm tra lại định dạng file. Lỗi chi tiết: {e}"
+  )
