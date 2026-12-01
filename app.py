@@ -228,42 +228,41 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
         for j, (st_name, start_d) in enumerate(pts):
             end_d = pts[j + 1][1] if j + 1 < len(pts) else start_d
             intervals.append((st_name, start_d, end_d))
+
         ck = didw_cust_keys[i]
         pk = didw_pjt_keys[i]
-        entry = (ck, first_stage_name, first_stage_date, last_stage_name, last_stage_date, intervals)
+        rec = {
+            "ck": ck,
+            "first_stage": first_stage_name,
+            "first_date": first_stage_date,
+            "last_stage": last_stage_name,
+            "last_date": last_stage_date,
+            "intervals": intervals,
+        }
         if pk:
-            by_pjt.setdefault(pk, []).append(entry)
+            by_pjt.setdefault(pk, []).append(rec)
         if ck:
-            by_cust.setdefault(ck, []).append(entry)
+            by_cust.setdefault(ck, []).append(rec)
 
     matched_stages = []
     for act_d, ck, pk in zip(act_dates, cust_keys, pjt_keys):
         if pd.isna(act_d):
             matched_stages.append("Non-Relevant")
             continue
-        candidates = None
+
+        candidates = []
         if pk and pk in by_pjt:
             pjt_entries = by_pjt[pk]
-            exact_both = [
-                (f_st, f_dt, l_st, l_dt, iv)
-                for c_d, f_st, f_dt, l_st, l_dt, iv in pjt_entries
-                if not ck or c_d == ck
-            ]
-            candidates = (
-                exact_both
-                if exact_both
-                else [(f_st, f_dt, l_st, l_dt, iv) for _, f_st, f_dt, l_st, l_dt, iv in pjt_entries]
-            )
+            exact_both = [r for r in pjt_entries if not ck or r["ck"] == ck]
+            candidates = exact_both if exact_both else pjt_entries
         elif ck and ck in by_cust:
-            candidates = [
-                (f_st, f_dt, l_st, l_dt, iv) for _, f_st, f_dt, l_st, l_dt, iv in by_cust[ck]
-            ]
+            candidates = by_cust[ck]
 
         found = "Non-Relevant"
         if candidates:
-            # 1) Ưu tiên khớp đúng khoảng [start_d, end_d] của từng stage
-            for _, _, _, _, intervals in candidates:
-                for st_name, start_d, end_d in intervals:
+            # 1) Khớp đúng khoảng [start_d, end_d] của từng stage
+            for r in candidates:
+                for st_name, start_d, end_d in r["intervals"]:
                     if start_d <= act_d <= end_d:
                         found = st_name
                         break
@@ -273,7 +272,9 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
             # 2) Nếu diễn ra trước mốc stage sớm nhất -> gán mặc định vào stage đầu tiên
             if found == "Non-Relevant":
                 pre_matches = [
-                    (f_dt, f_st) for _, f_st, f_dt, _, _, _ in candidates if act_d < f_dt
+                    (r["first_date"], r["first_stage"])
+                    for r in candidates
+                    if act_d < r["first_date"]
                 ]
                 if pre_matches:
                     pre_matches.sort(key=lambda x: x[0])
@@ -282,7 +283,9 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
             # 3) Nếu diễn ra sau mốc stage muộn nhất (follow-up) -> gán vào stage cuối cùng của dự án
             if found == "Non-Relevant":
                 post_matches = [
-                    (l_dt, l_st) for _, _, _, l_st, l_dt, _ in candidates if act_d > l_dt
+                    (r["last_date"], r["last_stage"])
+                    for r in candidates
+                    if act_d > r["last_date"]
                 ]
                 if post_matches:
                     post_matches.sort(key=lambda x: x[0], reverse=True)
