@@ -221,13 +221,16 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
         if not pts:
             continue
         pts.sort(key=lambda x: x[1])
+        first_stage_name, first_stage_date = pts[0][0], pts[0][1]
+        last_stage_name, last_stage_date = pts[-1][0], pts[-1][1]
+
         intervals = []
         for j, (st_name, start_d) in enumerate(pts):
             end_d = pts[j + 1][1] if j + 1 < len(pts) else start_d
             intervals.append((st_name, start_d, end_d))
         ck = didw_cust_keys[i]
         pk = didw_pjt_keys[i]
-        entry = (ck, intervals)
+        entry = (ck, first_stage_name, first_stage_date, last_stage_name, last_stage_date, intervals)
         if pk:
             by_pjt.setdefault(pk, []).append(entry)
         if ck:
@@ -241,20 +244,50 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
         candidates = None
         if pk and pk in by_pjt:
             pjt_entries = by_pjt[pk]
-            exact_both = [iv for c_d, iv in pjt_entries if not ck or c_d == ck]
-            candidates = exact_both if exact_both else [iv for _, iv in pjt_entries]
+            exact_both = [
+                (f_st, f_dt, l_st, l_dt, iv)
+                for c_d, f_st, f_dt, l_st, l_dt, iv in pjt_entries
+                if not ck or c_d == ck
+            ]
+            candidates = (
+                exact_both
+                if exact_both
+                else [(f_st, f_dt, l_st, l_dt, iv) for _, f_st, f_dt, l_st, l_dt, iv in pjt_entries]
+            )
         elif ck and ck in by_cust:
-            candidates = [iv for _, iv in by_cust[ck]]
+            candidates = [
+                (f_st, f_dt, l_st, l_dt, iv) for _, f_st, f_dt, l_st, l_dt, iv in by_cust[ck]
+            ]
 
         found = "Non-Relevant"
         if candidates:
-            for intervals in candidates:
+            # 1) Ưu tiên khớp đúng khoảng [start_d, end_d] của từng stage
+            for _, _, _, _, intervals in candidates:
                 for st_name, start_d, end_d in intervals:
                     if start_d <= act_d <= end_d:
                         found = st_name
                         break
                 if found != "Non-Relevant":
                     break
+
+            # 2) Nếu diễn ra trước mốc stage sớm nhất -> gán mặc định vào stage đầu tiên
+            if found == "Non-Relevant":
+                pre_matches = [
+                    (f_dt, f_st) for _, f_st, f_dt, _, _, _ in candidates if act_d < f_dt
+                ]
+                if pre_matches:
+                    pre_matches.sort(key=lambda x: x[0])
+                    found = pre_matches[0][1]
+
+            # 3) Nếu diễn ra sau mốc stage muộn nhất (follow-up) -> gán vào stage cuối cùng của dự án
+            if found == "Non-Relevant":
+                post_matches = [
+                    (l_dt, l_st) for _, _, _, l_st, l_dt, _ in candidates if act_d > l_dt
+                ]
+                if post_matches:
+                    post_matches.sort(key=lambda x: x[0], reverse=True)
+                    found = post_matches[0][1]
+
         matched_stages.append(found)
 
     df_act["Project Stage"] = matched_stages
@@ -561,7 +594,6 @@ def add_clean_barchart_to_sheet(
     chart.x_axis.tickLblPos = "low"
     chart.y_axis.tickLblPos = "nextTo"
 
-    # Đặt legend ở dưới và overlay=False để không dính chữ lên Title
     chart.legend.position = "b"
     chart.legend.overlay = False
 
