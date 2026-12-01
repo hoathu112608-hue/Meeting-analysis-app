@@ -1,4 +1,5 @@
 import io
+import re
 import zipfile
 import xml.etree.ElementTree as ET
 import numpy as np
@@ -123,6 +124,61 @@ def norm_text(val) -> str:
     return " ".join(str(val).strip().upper().split())
 
 
+def loose_key(val) -> str:
+    s = norm_text(val)
+    if not s:
+        return ""
+    return re.sub(r"[^A-Z0-9]+", "", s)
+
+
+def extract_keywords(val) -> set[str]:
+    s = norm_text(val)
+    if not s:
+        return set()
+    return {t for t in re.findall(r"[A-Z0-9]{2,}", s) if len(t) >= 2}
+
+
+def keyword_match_score(act_tokens: set[str], act_pjt_loose: str, rec: dict) -> float:
+    didw_tokens = rec["pjt_tokens"]
+    didw_pjt_loose = rec["pk_l"]
+    score = 0.0
+
+    if act_tokens and didw_tokens:
+        overlap = act_tokens & didw_tokens
+        if overlap:
+            cov_act = len(overlap) / len(act_tokens)
+            cov_didw = len(overlap) / len(didw_tokens)
+            score += 10.0 * cov_act + 3.0 * cov_didw + len(overlap)
+
+    if act_pjt_loose and didw_pjt_loose:
+        if act_pjt_loose == didw_pjt_loose:
+            score += 20.0
+        elif len(act_pjt_loose) >= 4 and (
+            act_pjt_loose in didw_pjt_loose or didw_pjt_loose in act_pjt_loose
+        ):
+            score += 6.0
+
+    return score
+
+
+def find_didw_sales_col(df_didw_raw: pd.DataFrame) -> str | None:
+    candidate_names = [
+        "Sales Member",
+        "Sales",
+        "Sales Rep",
+        "Salesperson",
+        "Owner",
+        "PIC",
+        "Account Manager",
+    ]
+    col_map = {norm_text(c): c for c in df_didw_raw.columns}
+    for cand in candidate_names:
+        k = norm_text(cand)
+        if k in col_map:
+            return col_map[k]
+    return None
+
+
 @st.cache_data(show_spinner="Filtering LT data and matching 9 project stages...")
 def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
     df_act_raw = read_excel_positional_cached(act_bytes, sheet_index=1)
@@ -181,15 +237,21 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
         if "Project Name" in df_act.columns
         else pd.Series("", index=df_act.index)
     )
-    cust_keys = cust_s.apply(norm_text).tolist()
-    pjt_keys = pjt_s.apply(norm_text).tolist()
-    act_dates = df_act["_act_date"].tolist()
-
-    df_act["Sales Member"] = (
+    sales_s = (
         df_act["Sales Member"]
         if "Sales Member" in df_act.columns
         else pd.Series("Unassigned", index=df_act.index)
     ).fillna("Unassigned").astype(str)
+
+    cust_keys = cust_s.apply(norm_text).tolist()
+    pjt_keys = pjt_s.apply(norm_text).tolist()
+    cust_loose = cust_s.apply(loose_key).tolist()
+    pjt_loose = pjt_s.apply(loose_key).tolist()
+    pjt_tokens_list = pjt_s.apply(extract_keywords).tolist()
+    sales_keys = sales_s.apply(norm_text).tolist()
+    act_dates = df_act["_act_date"].tolist()
+
+    df_act["Sales Member"] = sales_s
     df_act["Region"] = (
         df_act["Region"]
         if "Region" in df_act.columns
@@ -197,20 +259,35 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
     ).fillna("Unassigned").astype(str)
     df_act["Display Project Name"] = df_act["Project Name"].fillna("Non-Relevant").astype(str)
 
-    didw_cust_keys = (
-        df_didw_raw["Customer Name"].apply(norm_text).tolist()
+    didw_cust_s = (
+        df_didw_raw["Customer Name"]
         if "Customer Name" in df_didw_raw.columns
-        else [""] * len(df_didw_raw)
+        else pd.Series("", index=df_didw_raw.index)
     )
-    didw_pjt_keys = (
-        df_didw_raw["Project Name"].apply(norm_text).tolist()
+    didw_pjt_s = (
+        df_didw_raw["Project Name"]
         if "Project Name" in df_didw_raw.columns
-        else [""] * len(df_didw_raw)
+        else pd.Series("", index=df_didw_raw.index)
     )
+    didw_sales_col = find_didw_sales_col(df_didw_raw)
+    didw_sales_s = (
+        df_didw_raw[didw_sales_col]
+        if didw_sales_col
+        else pd.Series("", index=df_didw_raw.index)
+    )
+
+    didw_cust_keys = didw_cust_s.apply(norm_text).tolist()
+    didw_pjt_keys = didw_pjt_s.apply(norm_text).tolist()
+    didw_cust_loose = didw_cust_s.apply(loose_key).tolist()
+    didw_pjt_loose = didw_pjt_s.apply(loose_key).tolist()
+    didw_pjt_tokens = didw_pjt_s.apply(extract_keywords).tolist()
+    didw_sales_keys = didw_sales_s.apply(norm_text).tolist()
     stage_dt_lists = [parse_date_series(df_didw_raw[col]).tolist() for col in plan_cols]
 
-    by_pjt = {}
     by_cust = {}
+    by_cust_loose = {}
+    all_didw_recs = []
+
     n_didw = len(df_didw_raw)
     for i in range(n_didw):
         pts = []
@@ -229,71 +306,111 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
             end_d = pts[j + 1][1] if j + 1 < len(pts) else start_d
             intervals.append((st_name, start_d, end_d))
 
-        ck = didw_cust_keys[i]
-        pk = didw_pjt_keys[i]
+        ck, pk, sk = didw_cust_keys[i], didw_pjt_keys[i], didw_sales_keys[i]
+        ck_l, pk_l = didw_cust_loose[i], didw_pjt_loose[i]
         rec = {
             "ck": ck,
+            "ck_l": ck_l,
+            "pk": pk,
+            "pk_l": pk_l,
+            "sk": sk,
+            "pjt_tokens": didw_pjt_tokens[i],
             "first_stage": first_stage_name,
             "first_date": first_stage_date,
             "last_stage": last_stage_name,
             "last_date": last_stage_date,
             "intervals": intervals,
         }
-        if pk:
-            by_pjt.setdefault(pk, []).append(rec)
+        all_didw_recs.append(rec)
         if ck:
             by_cust.setdefault(ck, []).append(rec)
+        if ck_l:
+            by_cust_loose.setdefault(ck_l, []).append(rec)
+
+    def select_best_by_date_and_sales(act_d, recs, act_sk):
+        if not recs:
+            return None, None
+
+        def rank_rec(r):
+            same_sales = 1 if (act_sk and r["sk"] and act_sk == r["sk"]) else 0
+            in_span = 1 if (r["first_date"] <= act_d <= r["last_date"]) else 0
+            if act_d < r["first_date"]:
+                dist_days = (r["first_date"] - act_d).days
+            elif act_d > r["last_date"]:
+                dist_days = (act_d - r["last_date"]).days
+            else:
+                dist_days = 0
+            # Ưu tiên: cùng Sales -> nằm trong khoảng dự án -> khoảng cách ngày gần nhất
+            return (-same_sales, -in_span, dist_days)
+
+        best_rec = min(recs, key=rank_rec)
+
+        # 1) Khớp đúng khoảng [start_d, end_d] của từng stage trong dự án được chọn
+        for st_name, start_d, end_d in best_rec["intervals"]:
+            if start_d <= act_d <= end_d:
+                return st_name, "Matched: Stage Window"
+
+        # 2) Ngày diễn ra trước khi dự án bắt đầu -> gán vào stage đầu tiên của dự án gần nhất
+        if act_d < best_rec["first_date"]:
+            return best_rec["first_stage"], "Matched: Pre-Stage (Nearest Project)"
+
+        # 3) Ngày diễn ra sau mốc stage muộn nhất -> xếp vào stage cuối cùng (stage trước đó/mới nhất)
+        if act_d > best_rec["last_date"]:
+            return best_rec["last_stage"], "Matched: Post-Stage (Latest/Prior Stage)"
+
+        return best_rec["first_stage"], "Matched: Stage Window"
 
     matched_stages = []
-    for act_d, ck, pk in zip(act_dates, cust_keys, pjt_keys):
+    match_reasons = []
+
+    for act_d, ck, ck_l, pk_l, p_toks, act_sk in zip(
+        act_dates, cust_keys, cust_loose, pjt_loose, pjt_tokens_list, sales_keys
+    ):
         if pd.isna(act_d):
             matched_stages.append("Non-Relevant")
+            match_reasons.append("Non-Relevant: Missing/Invalid Date")
             continue
 
+        cust_recs = []
+        if ck and ck in by_cust:
+            cust_recs = by_cust[ck]
+        elif ck_l and ck_l in by_cust_loose:
+            cust_recs = by_cust_loose[ck_l]
+
         candidates = []
-        if pk and pk in by_pjt:
-            pjt_entries = by_pjt[pk]
-            exact_both = [r for r in pjt_entries if not ck or r["ck"] == ck]
-            candidates = exact_both if exact_both else pjt_entries
-        elif ck and ck in by_cust:
-            candidates = by_cust[ck]
-
-        found = "Non-Relevant"
-        if candidates:
-            # 1) Khớp đúng khoảng [start_d, end_d] của từng stage
-            for r in candidates:
-                for st_name, start_d, end_d in r["intervals"]:
-                    if start_d <= act_d <= end_d:
-                        found = st_name
-                        break
-                if found != "Non-Relevant":
-                    break
-
-            # 2) Nếu diễn ra trước mốc stage sớm nhất -> gán mặc định vào stage đầu tiên
-            if found == "Non-Relevant":
-                pre_matches = [
-                    (r["first_date"], r["first_stage"])
-                    for r in candidates
-                    if act_d < r["first_date"]
+        if cust_recs:
+            if p_toks or pk_l:
+                scored = [
+                    (keyword_match_score(p_toks, pk_l, r), r) for r in cust_recs
                 ]
-                if pre_matches:
-                    pre_matches.sort(key=lambda x: x[0])
-                    found = pre_matches[0][1]
+                max_sc = max(sc for sc, _ in scored)
+                if max_sc > 0:
+                    candidates = [r for sc, r in scored if sc == max_sc]
+                else:
+                    # Tên dự án trống hoặc không khớp từ khóa -> mặc định theo KH + Sales + khoảng thời gian
+                    candidates = cust_recs
+            else:
+                # Dòng trống/thiếu tên dự án -> đối chiếu KH + Sales + khoảng thời gian
+                candidates = cust_recs
+        elif p_toks or len(pk_l) >= 4:
+            scored_all = [
+                (keyword_match_score(p_toks, pk_l, r), r) for r in all_didw_recs
+            ]
+            max_sc_all = max((sc for sc, _ in scored_all), default=0.0)
+            if max_sc_all >= 3.0:
+                candidates = [r for sc, r in scored_all if sc == max_sc_all]
 
-            # 3) Nếu diễn ra sau mốc stage muộn nhất (follow-up) -> gán vào stage cuối cùng của dự án
-            if found == "Non-Relevant":
-                post_matches = [
-                    (r["last_date"], r["last_stage"])
-                    for r in candidates
-                    if act_d > r["last_date"]
-                ]
-                if post_matches:
-                    post_matches.sort(key=lambda x: x[0], reverse=True)
-                    found = post_matches[0][1]
+        if not candidates:
+            matched_stages.append("Non-Relevant")
+            match_reasons.append("Non-Relevant: Unmatched Customer & Project")
+            continue
 
-        matched_stages.append(found)
+        st_res, rsn_res = select_best_by_date_and_sales(act_d, candidates, act_sk)
+        matched_stages.append(st_res)
+        match_reasons.append(rsn_res)
 
     df_act["Project Stage"] = matched_stages
+    df_act["Match_Reason"] = match_reasons
     df_act["Clean Date"] = df_act["_act_date"].dt.strftime("%Y-%m-%d").fillna("")
 
     orig_cols = [c for c in df_act_raw.columns if not str(c).startswith("_")]
@@ -406,6 +523,7 @@ def compute_filtered_report_cached(
         "Type",
         "Activity_Category",
         "Project Stage",
+        "Match_Reason",
     ]
     extra_cols = [
         c
