@@ -244,7 +244,6 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
     ).fillna("Unassigned").astype(str)
 
     cust_keys = cust_s.apply(norm_text).tolist()
-    pjt_keys = pjt_s.apply(norm_text).tolist()
     cust_loose = cust_s.apply(loose_key).tolist()
     pjt_loose = pjt_s.apply(loose_key).tolist()
     pjt_tokens_list = pjt_s.apply(extract_keywords).tolist()
@@ -340,21 +339,17 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
                 dist_days = (act_d - r["last_date"]).days
             else:
                 dist_days = 0
-            # Ưu tiên: cùng Sales -> nằm trong khoảng dự án -> khoảng cách ngày gần nhất
             return (-same_sales, -in_span, dist_days)
 
         best_rec = min(recs, key=rank_rec)
 
-        # 1) Khớp đúng khoảng [start_d, end_d] của từng stage trong dự án được chọn
         for st_name, start_d, end_d in best_rec["intervals"]:
             if start_d <= act_d <= end_d:
                 return st_name, "Matched: Stage Window"
 
-        # 2) Ngày diễn ra trước khi dự án bắt đầu -> gán vào stage đầu tiên của dự án gần nhất
         if act_d < best_rec["first_date"]:
             return best_rec["first_stage"], "Matched: Pre-Stage (Nearest Project)"
 
-        # 3) Ngày diễn ra sau mốc stage muộn nhất -> xếp vào stage cuối cùng (stage trước đó/mới nhất)
         if act_d > best_rec["last_date"]:
             return best_rec["last_stage"], "Matched: Post-Stage (Latest/Prior Stage)"
 
@@ -380,22 +375,16 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
         candidates = []
         if cust_recs:
             if p_toks or pk_l:
-                scored = [
-                    (keyword_match_score(p_toks, pk_l, r), r) for r in cust_recs
-                ]
+                scored = [(keyword_match_score(p_toks, pk_l, r), r) for r in cust_recs]
                 max_sc = max(sc for sc, _ in scored)
                 if max_sc > 0:
                     candidates = [r for sc, r in scored if sc == max_sc]
                 else:
-                    # Tên dự án trống hoặc không khớp từ khóa -> mặc định theo KH + Sales + khoảng thời gian
                     candidates = cust_recs
             else:
-                # Dòng trống/thiếu tên dự án -> đối chiếu KH + Sales + khoảng thời gian
                 candidates = cust_recs
         elif p_toks or len(pk_l) >= 4:
-            scored_all = [
-                (keyword_match_score(p_toks, pk_l, r), r) for r in all_didw_recs
-            ]
+            scored_all = [(keyword_match_score(p_toks, pk_l, r), r) for r in all_didw_recs]
             max_sc_all = max((sc for sc, _ in scored_all), default=0.0)
             if max_sc_all >= 3.0:
                 candidates = [r for sc, r in scored_all if sc == max_sc_all]
@@ -411,6 +400,9 @@ def process_datasets_lt_only(act_bytes: bytes, didw_bytes: bytes) -> tuple[pd.Da
 
     df_act["Project Stage"] = matched_stages
     df_act["Match_Reason"] = match_reasons
+    df_act["Match_Status"] = np.where(
+        df_act["Project Stage"] == "Non-Relevant", "Non-Relevant", "Relevant (9 Stages)"
+    )
     df_act["Clean Date"] = df_act["_act_date"].dt.strftime("%Y-%m-%d").fillna("")
 
     orig_cols = [c for c in df_act_raw.columns if not str(c).startswith("_")]
@@ -523,6 +515,7 @@ def compute_filtered_report_cached(
         "Type",
         "Activity_Category",
         "Project Stage",
+        "Match_Status",
         "Match_Reason",
     ]
     extra_cols = [
@@ -546,7 +539,9 @@ def stage_pivot_df(chart_df: pd.DataFrame, stage_col_name: str = "Assigned_Stage
     for c_name in ["Meeting", "Meal"]:
         if c_name not in piv.columns:
             piv[c_name] = 0
-    piv = piv[["Meeting", "Meal"]].reset_index()
+    piv = piv[["Meeting", "Meal"]].copy()
+    piv["Total"] = piv["Meeting"] + piv["Meal"]
+    piv = piv.reset_index()
     piv.rename(columns={"Project Stage": stage_col_name}, inplace=True)
     return piv
 
@@ -751,7 +746,7 @@ def add_clean_barchart_to_sheet(
     ws.add_chart(chart, anchor_cell)
 
 
-def auto_fit_columns(ws, max_col_index: int = 3):
+def auto_fit_columns(ws, max_col_index: int = 4):
     for c_idx in range(1, max_col_index + 1):
         col_letter = get_column_letter(c_idx)
         max_len = 0
@@ -774,7 +769,7 @@ def build_report_excel_cached(
     end_iso: str,
 ) -> bytes:
     _, df_orig_lt = process_datasets_lt_only(act_bytes, didw_bytes)
-    _, overview_df, region_charts, sales_charts, filtered_details_df = compute_filtered_report_cached(
+    kpis, overview_df, region_pairs, sales_pairs, filtered_details_df = compute_filtered_report_cached(
         act_bytes, didw_bytes, sales_sel, region_sel, project_sel, start_iso, end_iso
     )
 
@@ -787,29 +782,67 @@ def build_report_excel_cached(
 
         ws_glob = wb.create_sheet(title="Global Summary")
         ws_glob.views.sheetView[0].showGridLines = True
+
+        kpi_df = pd.DataFrame(
+            [
+                {"Metric": "Total Projects (LT)", "Value": kpis["projects"]},
+                {"Metric": "Participating Sales (LT)", "Value": kpis["sales"]},
+                {"Metric": "Total Meetings (LT)", "Value": kpis["meetings"]},
+                {"Metric": "Total Meals (LT)", "Value": kpis["meals"]},
+                {"Metric": "Matched (9 Stages)", "Value": kpis["matched"]},
+                {"Metric": "Non-Relevant", "Value": kpis["non_rel"]},
+            ]
+        )
+        hdr_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+        hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        bdr = Border(
+            left=Side(border_style="thin", color="CBD5E1"),
+            right=Side(border_style="thin", color="CBD5E1"),
+            top=Side(border_style="thin", color="CBD5E1"),
+            bottom=Side(border_style="thin", color="CBD5E1"),
+        )
+        ws_glob.cell(row=1, column=1, value="KPI Summary (LT)").fill = hdr_fill
+        ws_glob.cell(row=1, column=1).font = hdr_font
+        ws_glob.cell(row=1, column=1).border = bdr
+        ws_glob.cell(row=1, column=2, value="Count").fill = hdr_fill
+        ws_glob.cell(row=1, column=2).font = hdr_font
+        ws_glob.cell(row=1, column=2).border = bdr
+        ws_glob.cell(row=1, column=2).alignment = Alignment(horizontal="right", vertical="center")
+
+        for idx_k, r_k in enumerate(kpi_df.itertuples(index=False), start=2):
+            c_m = ws_glob.cell(row=idx_k, column=1, value=r_k.Metric)
+            c_m.font = Font(name="Calibri", size=11, color="0F172A")
+            c_m.border = bdr
+            c_v = ws_glob.cell(row=idx_k, column=2, value=int(r_k.Value))
+            c_v.font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+            c_v.border = bdr
+            c_v.alignment = Alignment(horizontal="right", vertical="center")
+            c_v.number_format = "#,##0"
+
+        glob_tbl_start = len(kpi_df) + 3
         glob_tbl = stage_pivot_df(overview_df, "Assigned_Stage")
-        style_summary_table(ws_glob, start_row=1, df_tbl=glob_tbl)
+        style_summary_table(ws_glob, start_row=glob_tbl_start, df_tbl=glob_tbl)
         add_clean_barchart_to_sheet(
             ws=ws_glob,
-            title="Global Overview: Meeting & Meal by Stage",
+            title="Global Overview (LT): Meeting & Meal by Project Stage",
             cat_col=1,
-            cat_start_row=2,
-            cat_end_row=1 + len(glob_tbl),
+            cat_start_row=glob_tbl_start + 1,
+            cat_end_row=glob_tbl_start + len(glob_tbl),
             val_start_col=2,
             val_end_col=3,
-            val_start_row=1,
-            val_end_row=1 + len(glob_tbl),
-            anchor_cell="E2",
+            val_start_row=glob_tbl_start,
+            val_end_row=glob_tbl_start + len(glob_tbl),
+            anchor_cell="F2",
             width_cm=38.0,
-            height_cm=17.5,
+            height_cm=18.5,
         )
-        auto_fit_columns(ws_glob, max_col_index=3)
+        auto_fit_columns(ws_glob, max_col_index=4)
 
         ws_reg = wb.create_sheet(title="Region Breakdown")
         ws_reg.views.sheetView[0].showGridLines = True
         curr_row = 1
-        for reg_name, rdf in region_charts:
-            sec_cell = ws_reg.cell(row=curr_row, column=1, value=f"Region: {reg_name}")
+        for reg_name, rdf in region_pairs:
+            sec_cell = ws_reg.cell(row=curr_row, column=1, value=f"Region (LT): {reg_name}")
             sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
             ws_reg.row_dimensions[curr_row].height = 24
             tbl_start = curr_row + 1
@@ -818,7 +851,7 @@ def build_report_excel_cached(
             tbl_end = tbl_start + len(rtbl)
             add_clean_barchart_to_sheet(
                 ws=ws_reg,
-                title=f"Region ({reg_name}): Meeting & Meal by Stage",
+                title=f"Region (LT): {reg_name}",
                 cat_col=1,
                 cat_start_row=tbl_start + 1,
                 cat_end_row=tbl_end,
@@ -826,18 +859,18 @@ def build_report_excel_cached(
                 val_end_col=3,
                 val_start_row=tbl_start,
                 val_end_row=tbl_end,
-                anchor_cell=f"E{curr_row}",
+                anchor_cell=f"F{curr_row}",
                 width_cm=38.0,
                 height_cm=17.0,
             )
             curr_row = max(tot_r + 3, curr_row + 35)
-        auto_fit_columns(ws_reg, max_col_index=3)
+        auto_fit_columns(ws_reg, max_col_index=4)
 
         ws_sls = wb.create_sheet(title="Sales Breakdown")
         ws_sls.views.sheetView[0].showGridLines = True
         curr_row = 1
-        for sls_name, sdf in sales_charts:
-            sec_cell = ws_sls.cell(row=curr_row, column=1, value=f"Sales Member: {sls_name}")
+        for sls_name, sdf in sales_pairs:
+            sec_cell = ws_sls.cell(row=curr_row, column=1, value=f"Sales Member (LT): {sls_name}")
             sec_cell.font = Font(name="Calibri", size=12, bold=True, color="1E3A8A")
             ws_sls.row_dimensions[curr_row].height = 24
             tbl_start = curr_row + 1
@@ -846,7 +879,7 @@ def build_report_excel_cached(
             tbl_end = tbl_start + len(stbl)
             add_clean_barchart_to_sheet(
                 ws=ws_sls,
-                title=f"Sales ({sls_name}): Meeting & Meal by Stage",
+                title=f"Sales Member (LT): {sls_name}",
                 cat_col=1,
                 cat_start_row=tbl_start + 1,
                 cat_end_row=tbl_end,
@@ -854,12 +887,12 @@ def build_report_excel_cached(
                 val_end_col=3,
                 val_start_row=tbl_start,
                 val_end_row=tbl_end,
-                anchor_cell=f"E{curr_row}",
+                anchor_cell=f"F{curr_row}",
                 width_cm=38.0,
                 height_cm=17.0,
             )
             curr_row = max(tot_r + 3, curr_row + 35)
-        auto_fit_columns(ws_sls, max_col_index=3)
+        auto_fit_columns(ws_sls, max_col_index=4)
 
         desired_order = [
             "Global Summary",
@@ -1011,10 +1044,13 @@ if act_file and didw_file:
         end_iso=applied["end_iso"],
     )
 
+    report_filename = (
+        f"Meeting_Stage_Report_LT_{applied['start_iso']}_to_{applied['end_iso']}.xlsx"
+    )
     st.download_button(
         label="📥 Download Excel Report (.xlsx)",
         data=excel_bytes,
-        file_name="Meeting_Stage_Report_LT.xlsx",
+        file_name=report_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
